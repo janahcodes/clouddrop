@@ -1,0 +1,164 @@
+  <p class="tagline">Anything added here shows up on every device in this room, and on its wall.</p>
+  <section class="card room">
+    <img src="/r/{{CODE}}/qr.svg" alt="QR code for this room">
+    <div>
+      <p class="muted" style="margin:0">Room code</p>
+      <div class="code">{{CODE}}</div>
+      <p class="muted" style="margin:0 0 10px">Scan the QR code with your phone camera,
+        or open this site on another device and enter the code.</p>
+      <a class="btn" href="/w/{{CODE}}">Open the wall for a big screen</a>
+    </div>
+  </section>
+
+  <section class="card">
+    <label class="drop" id="drop">
+      <input type="file" id="file" multiple hidden>
+      <strong>Choose photos or files</strong> or drag them here
+      <small>Up to 10 MB each</small>
+    </label>
+    <input class="caption" id="caption" maxlength="140" placeholder="Add a caption (optional)">
+    <div class="rec" id="rec">
+      <button class="btn" id="recbtn" type="button">&#127908; Record a voice note</button>
+      <span class="muted" id="rectime" style="margin:0"></span>
+    </div>
+    <p id="status"></p>
+  </section>
+
+  <section class="card">
+    <div class="head"><h2>In this room</h2><span class="muted" id="count"></span></div>
+    <ul id="list"><li class="empty">Loading&hellip;</li></ul>
+  </section>
+<script>
+const ROOM = "{{CODE}}", api = "/api/rooms/" + ROOM + "/files";
+const HOST_KEY = localStorage.getItem("host:" + ROOM);   // only the browser that started the room has it
+const list = document.getElementById("list"), count = document.getElementById("count"),
+      status = document.getElementById("status"), drop = document.getElementById("drop"),
+      input = document.getElementById("file"), caption = document.getElementById("caption");
+let shown = null;
+
+function size(n) {
+  return n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : (n / 1048576).toFixed(1) + " MB";
+}
+function say(msg, err) { status.textContent = msg; status.className = err ? "err" : ""; }
+
+async function load() {
+  let files;
+  try { files = await (await fetch(api)).json(); } catch { return; }   // offline for a moment: try again next time
+  // Only redraw when the file list changed, so previews and players don't restart.
+  const ids = files.map(f => f.id).join();
+  if (ids === shown) return;
+  shown = ids;
+  count.textContent = files.length + (files.length === 1 ? " item" : " items");
+  list.replaceChildren();
+  if (!files.length) {
+    list.innerHTML = '<li class="empty">Nothing yet. Add a photo or a voice note here or from another device.</li>';
+    return;
+  }
+  for (const f of files) {
+    const li = document.createElement("li");
+    li.innerHTML = '<div class="icon"></div><div class="meta"><div class="name"></div>' +
+      '<div class="cap"></div><div class="sub"></div></div><a class="btn">Download</a>';
+    const icon = li.querySelector(".icon");
+    if (f.is_image) {
+      const img = document.createElement("img");
+      img.src = f.preview;
+      img.alt = "";
+      icon.append(img);
+    } else if (f.is_audio) {
+      icon.innerHTML = "&#127908;";
+      const audio = document.createElement("audio");
+      audio.controls = true;
+      audio.preload = "none";
+      audio.src = f.preview;
+      li.querySelector(".meta").append(audio);
+    } else {
+      icon.textContent = f.name.includes(".") ? f.name.split(".").pop().slice(0, 4).toUpperCase() : "FILE";
+    }
+    li.querySelector(".name").textContent = f.is_audio ? "Voice note" : f.name;
+    li.querySelector(".cap").textContent = f.caption;
+    li.querySelector(".sub").textContent = size(f.size) + " · " + new Date(f.last_modified).toLocaleString();
+    li.querySelector("a").href = f.download;
+    if (HOST_KEY) {
+      const del = document.createElement("button");
+      del.className = "btn del";
+      del.textContent = "Delete";
+      del.onclick = async () => {
+        if (!confirm("Delete " + (f.is_audio ? "this voice note" : f.name) + "?")) return;
+        const res = await fetch(f.download, { method: "DELETE", headers: { "X-Host-Key": HOST_KEY } });
+        say(res.ok ? "Deleted" : "Could not delete", !res.ok);
+        load();
+      };
+      li.append(del);
+    }
+    list.append(li);
+  }
+}
+
+async function send(file, name) {
+  const body = new FormData();
+  body.append("file", file, name || file.name);
+  body.append("caption", caption.value);
+  const res = await fetch(api, { method: "POST", body });
+  if (!res.ok) { say((name || file.name) + ": " + ((await res.json()).detail || "upload failed"), true); return false; }
+  return true;
+}
+
+async function upload(files) {
+  for (const file of files) {
+    say("Uploading " + file.name + "…");
+    if (!await send(file)) return;
+  }
+  say(files.length === 1 ? "Uploaded " + files[0].name : "Uploaded " + files.length + " files");
+  input.value = "";
+  caption.value = "";
+  load();
+}
+
+input.onchange = () => upload([...input.files]);
+drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
+drop.ondragleave = () => drop.classList.remove("over");
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); upload([...e.dataTransfer.files]); };
+
+// Voice notes: tap to start, tap again to stop and send. At most one minute.
+const rec = document.getElementById("rec"), recbtn = document.getElementById("recbtn"),
+      rectime = document.getElementById("rectime");
+const TYPES = [["audio/webm;codecs=opus", "webm"], ["audio/mp4", "m4a"], ["audio/ogg;codecs=opus", "ogg"]];
+let recorder = null, timer = null;
+if (!navigator.mediaDevices || !window.MediaRecorder) {
+  recbtn.disabled = true;
+  rectime.textContent = "Voice notes need a secure (https) link or this computer's own browser.";
+}
+recbtn.onclick = async () => {
+  if (recorder) { recorder.stop(); return; }
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+  catch { say("Microphone access was not allowed", true); return; }
+  const [mime, ext] = TYPES.find(([t]) => MediaRecorder.isTypeSupported(t)) || ["", "webm"];
+  recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : {});
+  const chunks = [], started = Date.now();
+  recorder.ondataavailable = e => chunks.push(e.data);
+  recorder.onstop = async () => {
+    clearInterval(timer);
+    stream.getTracks().forEach(t => t.stop());
+    rec.classList.remove("live");
+    recbtn.innerHTML = "&#127908; Record a voice note";
+    rectime.textContent = "";
+    recorder = null;
+    say("Sending voice note…");
+    const blob = new Blob(chunks, { type: mime.split(";")[0] || "audio/webm" });
+    if (await send(blob, "voice-note." + ext)) { say("Voice note sent"); caption.value = ""; load(); }
+  };
+  recorder.start();
+  rec.classList.add("live");
+  recbtn.innerHTML = "&#9632; Stop and send";
+  timer = setInterval(() => {
+    const s = Math.floor((Date.now() - started) / 1000);
+    rectime.textContent = "0:" + String(s).padStart(2, "0") + " / 1:00";
+    if (s >= 60) recorder.stop();
+  }, 250);
+};
+
+load();
+// Check for new things every 3 seconds while the tab is open.
+setInterval(() => { if (!document.hidden) load(); }, 3000);
+</script>

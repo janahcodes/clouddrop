@@ -8,10 +8,13 @@ exec > >(tee /var/log/clouddrop-setup.log) 2>&1
 dnf install -y python3.11 python3.11-pip
 mkdir -p /opt/clouddrop/app
 cd /opt/clouddrop
-echo '${main_py}'      | base64 -d | gunzip > app/main.py
-echo '${storage_py}'   | base64 -d | gunzip > app/storage.py
-echo '${requirements}' | base64 -d | gunzip > requirements.txt
+# Code version ${app_hash}, uploaded to the bucket by Terraform.
+aws s3 cp --recursive --region ${region} s3://${bucket}/deploy/ /opt/clouddrop/
 touch app/__init__.py
+# The key that room host keys are made from. Made once, readable only by root
+# (systemd reads it before starting the service as the clouddrop user).
+install -m 600 /dev/null /etc/clouddrop.env
+echo "CLOUDDROP_SECRET=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" > /etc/clouddrop.env
 python3.11 -m venv venv
 venv/bin/pip install -r requirements.txt
 useradd --system --no-create-home clouddrop || true
@@ -26,6 +29,7 @@ User=clouddrop
 WorkingDirectory=/opt/clouddrop
 Environment=BUCKET_NAME=${bucket}
 Environment=AWS_REGION=${region}
+EnvironmentFile=/etc/clouddrop.env
 ExecStart=/opt/clouddrop/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --proxy-headers
 Restart=always
 

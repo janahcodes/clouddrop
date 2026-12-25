@@ -14,3 +14,6 @@ infra/tfplan
 # macOS
 .DS_Store
 .Rhistory
+
+# Files stored on this computer when no bucket is set
+data/

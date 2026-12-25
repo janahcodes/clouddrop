@@ -1,14 +1,19 @@
-"""Tests for the web service. S3 is replaced by moto's in-memory fake, so
-they run offline and touch no real AWS account."""
+"""Tests for the web service. Every API test runs twice: once against S3
+(replaced by moto's in-memory fake, so no real AWS account is touched) and
+once against a folder on disk."""
+
+import time
 
 import boto3
 import pytest
 from fastapi.testclient import TestClient
 from moto import mock_aws
 
-from app.main import app, get_store
+from app.main import app, get_secret, get_store, host_key
 from app.storage import (
     FileStore,
+    LocalStore,
+    clean_caption,
     is_valid_file_id,
     is_valid_room,
     new_room_code,
@@ -19,8 +24,14 @@ REGION = "us-east-2"
 BUCKET = "test-bucket"
 
 
-@pytest.fixture
-def store(monkeypatch):
+SECRET = b"test-secret"
+
+
+@pytest.fixture(params=["s3", "local"])
+def store(request, monkeypatch, tmp_path):
+    if request.param == "local":
+        yield LocalStore(tmp_path)
+        return
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
     with mock_aws():
@@ -31,8 +42,15 @@ def store(monkeypatch):
 
 
 @pytest.fixture
+def s3_only(store):
+    if store.local:
+        pytest.skip("S3 only")
+
+
+@pytest.fixture
 def client(store):
     app.dependency_overrides[get_store] = lambda: store
+    app.dependency_overrides[get_secret] = lambda: SECRET
     yield TestClient(app)
     app.dependency_overrides.clear()
 
@@ -42,8 +60,13 @@ def room(client):
     return client.post("/api/rooms").json()["code"]
 
 
-def upload(client, room, name="hello.txt", data=b"hello"):
-    return client.post(f"/api/rooms/{room}/files", files={"file": (name, data, "text/plain")})
+def host(room):
+    return {"X-Host-Key": host_key(room, SECRET)}
+
+
+def upload(client, room, name="hello.txt", data=b"hello", caption=None, kind="text/plain"):
+    extra = {"data": {"caption": caption}} if caption is not None else {}
+    return client.post(f"/api/rooms/{room}/files", files={"file": (name, data, kind)}, **extra)
 
 
 def test_health(client):
@@ -60,10 +83,12 @@ def test_home_page_renders(client):
     assert "Start a room" in res.text
 
 
-def test_create_room_gives_valid_code(client):
+def test_create_room_gives_valid_code_and_host_key(client):
     res = client.post("/api/rooms")
     assert res.status_code == 201
-    assert is_valid_room(res.json()["code"])
+    body = res.json()
+    assert is_valid_room(body["code"])
+    assert body["host_key"] == host_key(body["code"], SECRET)
 
 
 def test_room_page_and_qr_code(client, room):
@@ -100,15 +125,17 @@ def test_rooms_are_separate(client, room):
     assert client.get(f"/api/rooms/{other}/files").json() == []
 
 
-def test_image_gets_preview_url(client, room):
+def test_image_gets_preview_that_opens_inline(client, room, s3_only):
     upload(client, room, name="photo.jpg", data=b"\xff\xd8fakejpeg")
     f = client.get(f"/api/rooms/{room}/files").json()[0]
     assert f["is_image"] is True
-    assert f["preview"].startswith(f"https://s3.{REGION}.amazonaws.com/")
-    assert "attachment" not in f["preview"]
+    assert f["preview"] == f"/api/rooms/{room}/files/{f['id']}?inline=1"
+    url = client.get(f["preview"], follow_redirects=False).headers["location"]
+    assert url.startswith(f"https://s3.{REGION}.amazonaws.com/")
+    assert "attachment" not in url
 
 
-def test_download_redirects_to_signed_regional_url(client, room):
+def test_download_redirects_to_signed_regional_url(client, room, s3_only):
     f = upload(client, room).json()
     res = client.get(f"/api/rooms/{room}/files/{f['id']}", follow_redirects=False)
     assert res.status_code == 302
@@ -119,20 +146,30 @@ def test_download_redirects_to_signed_regional_url(client, room):
     assert "attachment" in url
 
 
-def test_delete(client, room):
+def test_host_can_delete(client, room):
     f = upload(client, room).json()
-    assert client.delete(f"/api/rooms/{room}/files/{f['id']}").status_code == 204
+    assert client.delete(f"/api/rooms/{room}/files/{f['id']}", headers=host(room)).status_code == 204
     assert client.get(f"/api/rooms/{room}/files").json() == []
+
+
+def test_guests_cannot_delete(client, room):
+    f = upload(client, room).json()
+    url = f"/api/rooms/{room}/files/{f['id']}"
+    assert client.delete(url).status_code == 403
+    other = client.post("/api/rooms").json()
+    # The host key of one room does not work in another.
+    assert client.delete(url, headers={"X-Host-Key": other["host_key"]}).status_code == 403
+    assert len(client.get(f"/api/rooms/{room}/files").json()) == 1
 
 
 def test_missing_file_is_404(client, room):
     file_id = "0" * 32 + "/nope.txt"
     assert client.get(f"/api/rooms/{room}/files/{file_id}", follow_redirects=False).status_code == 404
-    assert client.delete(f"/api/rooms/{room}/files/{file_id}").status_code == 404
+    assert client.delete(f"/api/rooms/{room}/files/{file_id}", headers=host(room)).status_code == 404
 
 
 def test_invalid_file_id_is_rejected(client, room):
-    assert client.delete(f"/api/rooms/{room}/files/not-a-valid-id").status_code == 400
+    assert client.delete(f"/api/rooms/{room}/files/not-a-valid-id", headers=host(room)).status_code == 400
     assert client.get(f"/api/rooms/{room}/files/../../etc/passwd").status_code in (400, 404)
 
 
@@ -145,7 +182,7 @@ def test_oversize_upload_is_rejected(client, room, monkeypatch):
     assert upload(client, room, data=b"x" * 11).status_code == 413
 
 
-def test_files_are_stored_under_rooms_prefix(client, room, store):
+def test_files_are_stored_under_rooms_prefix(client, room, store, s3_only):
     upload(client, room)
     keys = [o["Key"] for o in store.s3.list_objects_v2(Bucket=BUCKET)["Contents"]]
     # The IAM role and the S3 lifecycle rule both rely on this prefix.
@@ -169,3 +206,113 @@ def test_file_id_pattern():
     assert is_valid_file_id("a" * 32 + "/file.txt")
     assert not is_valid_file_id("../secret")
     assert not is_valid_file_id("a" * 32 + "/../x")
+
+
+# --- Live wall: captions, voice notes, local storage ---
+
+
+def test_caption_is_saved_and_cleaned(client, room):
+    upload(client, room, name="cake.jpg", data=b"\xff\xd8x", caption="  Happy\nbirthday, Mira! 🎂 ")
+    f = client.get(f"/api/rooms/{room}/files").json()[0]
+    assert f["caption"] == "Happy birthday, Mira! 🎂"
+
+
+def test_caption_is_capped_at_140_characters(client, room):
+    upload(client, room, caption="x" * 500)
+    assert len(client.get(f"/api/rooms/{room}/files").json()[0]["caption"]) == 140
+
+
+def test_voice_note_is_recognised_and_playable(client, room, store):
+    upload(client, room, name="voice-note.webm", data=b"\x1a\x45\xdf\xa3fake", kind="audio/webm")
+    f = client.get(f"/api/rooms/{room}/files").json()[0]
+    assert f["is_audio"] is True and f["is_image"] is False
+    assert f["preview"].endswith("?inline=1")
+    res = client.get(f["preview"], follow_redirects=False)
+    assert res.status_code == 302
+    if store.local:
+        played = client.get(res.headers["location"])
+        assert played.content == b"\x1a\x45\xdf\xa3fake"
+        assert played.headers["content-type"] == "audio/webm"
+    else:
+        assert "voice-note.webm" in res.headers["location"] and "attachment" not in res.headers["location"]
+
+
+def test_newest_first(client, room, store):
+    for name in ["a.txt", "b.txt", "c.txt"]:
+        upload(client, room, name=name)
+    names = [f["name"] for f in client.get(f"/api/rooms/{room}/files").json()]
+    assert set(names) == {"a.txt", "b.txt", "c.txt"}
+    dates = [f["last_modified"] for f in client.get(f"/api/rooms/{room}/files").json()]
+    assert dates == sorted(dates, reverse=True)
+
+
+def test_wall_page_renders(client, room):
+    res = client.get(f"/w/{room}")
+    assert res.status_code == 200
+    assert room in res.text and "Add your photos and voice notes" in res.text
+    assert client.get(f"/w/{room.lower()}", follow_redirects=False).status_code == 307
+    assert client.get("/w/NOPE").status_code == 404
+
+
+def test_white_qr_code_for_the_dark_wall(client, room):
+    assert 'stroke="#fff"' in client.get(f"/r/{room}/qr.svg?dark=1").text
+
+
+def test_local_file_is_served_by_the_app(store, client, room):
+    if not store.local:
+        pytest.skip("local only")
+    f = upload(client, room, name="photo.jpg", data=b"\xff\xd8jpeg").json()
+    res = client.get(f"/api/rooms/{room}/files/{f['id']}?inline=1")
+    assert res.status_code == 200 and res.content == b"\xff\xd8jpeg"
+    assert res.headers["content-type"] == "image/jpeg"
+    assert res.headers["content-disposition"].startswith("inline")
+    saved = client.get(f"/api/rooms/{room}/files/{f['id']}")
+    assert saved.headers["content-disposition"].startswith("attachment")
+
+
+def test_uploaded_html_is_never_opened_in_the_page(store, client, room):
+    # An uploaded web page must not run on this site, even if the uploader says it is HTML.
+    if not store.local:
+        pytest.skip("local only")
+    f = upload(client, room, name="evil.html", data=b"<script>alert(1)</script>", kind="text/html").json()
+    res = client.get(f"/api/rooms/{room}/raw/{f['id']}")
+    assert res.headers["content-type"] == "application/octet-stream"
+    assert res.headers["content-disposition"].startswith("attachment")
+    assert res.headers["x-content-type-options"] == "nosniff"
+    assert res.headers["content-security-policy"] == "sandbox"
+
+
+def test_raw_route_is_off_with_s3(store, client, room):
+    if store.local:
+        pytest.skip("S3 only")
+    f = upload(client, room).json()
+    assert client.get(f"/api/rooms/{room}/raw/{f['id']}").status_code == 404
+
+
+def test_local_files_expire_after_a_day(tmp_path):
+    now = [1_000_000.0]
+    store = LocalStore(tmp_path, clock=lambda: now[0])
+    store.put("ABCDEF", "old.txt", b"old", "text/plain")
+    now[0] += 3600
+    store.put("ABCDEF", "new.txt", b"new", "text/plain")
+    now[0] += 23.5 * 3600            # old.txt is now 24.5 hours old, new.txt 23.5
+    assert [f.name for f in store.list("ABCDEF")] == ["new.txt"]
+    now[0] += 3600
+    assert store.list("ABCDEF") == []
+    assert not (tmp_path / "rooms" / "ABCDEF").exists()
+
+
+def test_s3_listing_finds_the_newest_beyond_the_first_page(client, room, store, s3_only):
+    # S3 returns keys in name order (random uuids), 1000 per page at most; the
+    # newest file must still come first even when it sorts last by name.
+    for i in range(5):
+        upload(client, room, name=f"f{i}.txt")
+    time.sleep(1.1)                  # S3 times are in whole seconds
+    newest = upload(client, room, name="newest.txt").json()
+    listed = store.list(room, limit=1)
+    assert listed[0].id == newest["id"]
+
+
+def test_clean_caption():
+    assert clean_caption(None) == ""
+    assert clean_caption("a\tb\x00c") == "a b c"

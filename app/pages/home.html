@@ -1,0 +1,47 @@
+  <p class="tagline">Move files between your devices, or put everyone's photos and voice notes on one big screen. No accounts, no app.</p>
+  <div class="grid">
+    <section class="card">
+      <h2>Start a room</h2>
+      <p class="muted">Get a code and a QR code to open on your other device.</p>
+      <button class="btn primary" id="start">Start a room</button>
+    </section>
+    <section class="card">
+      <h2>Join a room</h2>
+      <p class="muted">Type the 6-character code shown on your other device.</p>
+      <form class="join" id="join">
+        <input id="code" maxlength="6" placeholder="ABC234" autocomplete="off" required>
+        <button class="btn primary">Join</button>
+      </form>
+    </section>
+  </div>
+  <section class="card wallcard">
+    <div>
+      <h2>Start a live wall</h2>
+      <p class="muted" style="margin:0">For a party, a class or a wedding. Put the wall on a TV or projector;
+        guests scan one QR code and their photos and voice notes appear on it within seconds.</p>
+    </div>
+    <button class="btn primary" id="wall">Start a wall</button>
+  </section>
+  <section class="card">
+    <h2>How it works</h2>
+    <ol class="steps">
+      <li>Start a room on one device.</li>
+      <li>Scan its QR code (or type the code) on the other device.</li>
+      <li>Upload on either one. The file appears on both within a few seconds.</li>
+      <li>On a wall, guests add a caption or record a voice note, and only the host can take things down.</li>
+    </ol>
+  </section>
+<script>
+async function start(where) {
+  const { code, host_key } = await (await fetch("/api/rooms", { method: "POST" })).json();
+  // The host key stays in this browser: it is what lets you delete things later.
+  localStorage.setItem("host:" + code, host_key);
+  location.href = where + code;
+}
+document.getElementById("start").onclick = () => start("/r/");
+document.getElementById("wall").onclick = () => start("/w/");
+document.getElementById("join").onsubmit = e => {
+  e.preventDefault();
+  location.href = "/r/" + document.getElementById("code").value.trim().toUpperCase();
+};
+</script>

@@ -1,17 +1,26 @@
-"""Thin wrapper around the S3 bucket that holds uploaded files.
+"""Where uploaded files live: an S3 bucket in the cloud, or a folder on disk.
 
 Every file belongs to a room and is stored under "rooms/<CODE>/<id>", where
-<id> is "<uuid>/<safe-filename>". An S3 lifecycle rule deletes everything
-under "rooms/" one day after upload.
+<id> is "<uuid>/<safe-filename>". Files are deleted one day after upload: in
+S3 by a lifecycle rule, on disk by a sweep that runs on every upload and listing.
 
-The service never handles AWS keys. boto3 picks up temporary credentials
-from the EC2 instance role via the instance metadata service (IMDSv2).
+Both stores have the same methods, so the web service does not care which one
+it talks to. With S3 the service never handles AWS keys: boto3 picks up
+temporary credentials from the EC2 instance role (IMDSv2).
 """
 
+import json
+import os
 import re
 import secrets
+import shutil
+import time
+import unicodedata
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import quote, unquote
 
 import boto3
 from botocore.exceptions import ClientError
@@ -24,6 +33,11 @@ ROOM_PATTERN = re.compile(r"^[A-HJKMNP-Z2-9]{6}$")
 FILE_ID_PATTERN = re.compile(r"^[0-9a-f]{32}/[A-Za-z0-9._-]{1,128}$")
 UNSAFE_CHARS = re.compile(r"[^A-Za-z0-9._-]")
 IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "gif", "webp", "heic", "avif"}
+# Voice notes: Chrome and Firefox record webm or ogg, Safari records mp4 audio.
+AUDIO_EXTENSIONS = {"webm", "ogg", "oga", "m4a", "mp3", "wav", "aac"}
+MAX_CAPTION = 140
+LIFETIME_SECONDS = 24 * 3600
+MAX_LISTED = 1000
 
 
 @dataclass
@@ -33,6 +47,8 @@ class StoredFile:
     size: int
     last_modified: str
     is_image: bool
+    is_audio: bool = False
+    caption: str = ""
 
 
 def new_room_code() -> str:
@@ -54,11 +70,48 @@ def safe_filename(name: str) -> str:
     return (cleaned or "file")[:128]
 
 
+def clean_caption(text: str | None) -> str:
+    """One line of plain text, at most 140 characters, no control characters."""
+    if not text:
+        return ""
+    text = "".join(" " if unicodedata.category(c).startswith("C") else c for c in text)
+    return " ".join(text.split())[:MAX_CAPTION]
+
+
+def extension(name: str) -> str:
+    return name.rsplit(".", 1)[-1].lower() if "." in name else ""
+
+
 def is_image(name: str) -> bool:
-    return name.rsplit(".", 1)[-1].lower() in IMAGE_EXTENSIONS
+    return extension(name) in IMAGE_EXTENSIONS
+
+
+def is_audio(name: str) -> bool:
+    return extension(name) in AUDIO_EXTENSIONS
+
+
+def describe(file_id: str, size: int, modified: datetime, caption: str) -> StoredFile:
+    name = file_id.split("/", 1)[-1]
+    return StoredFile(
+        id=file_id,
+        name=name,
+        size=size,
+        last_modified=modified.isoformat(),
+        is_image=is_image(name),
+        is_audio=is_audio(name),
+        caption=caption,
+    )
+
+
+def newest_first(files: list[StoredFile], limit: int) -> list[StoredFile]:
+    return sorted(files, key=lambda f: f.last_modified, reverse=True)[:limit]
 
 
 class FileStore:
+    """Files in a private S3 bucket. Captions ride along as object metadata."""
+
+    local = False
+
     def __init__(self, bucket: str, region: str, client=None):
         self.bucket = bucket
         # Regional endpoint: presigned URLs built for the global endpoint get
@@ -66,6 +119,8 @@ class FileStore:
         self.s3 = client or boto3.client(
             "s3", region_name=region, endpoint_url=f"https://s3.{region}.amazonaws.com"
         )
+        # Captions never change, so each one is read once (one HEAD request per file).
+        self._captions: dict[str, str] = {}
 
     @staticmethod
     def _prefix(room: str) -> str:
@@ -80,36 +135,47 @@ class FileStore:
         except ClientError:
             return False
 
-    def put(self, room: str, filename: str, data: bytes, content_type: str) -> StoredFile:
+    def put(
+        self, room: str, filename: str, data: bytes, content_type: str, caption: str = ""
+    ) -> StoredFile:
         name = safe_filename(filename)
         file_id = f"{uuid.uuid4().hex}/{name}"
+        caption = clean_caption(caption)
+        key = self._prefix(room) + file_id
         self.s3.put_object(
             Bucket=self.bucket,
-            Key=self._prefix(room) + file_id,
+            Key=key,
             Body=data,
             ContentType=content_type or "application/octet-stream",
+            # S3 metadata must be ASCII, so the caption is percent-encoded.
+            Metadata={"caption": quote(caption)} if caption else {},
         )
-        return StoredFile(
-            id=file_id, name=name, size=len(data), last_modified="", is_image=is_image(name)
-        )
+        self._captions[key] = caption
+        return describe(file_id, len(data), datetime.now(timezone.utc), caption)
+
+    def _caption(self, key: str) -> str:
+        if key not in self._captions:
+            meta = self.s3.head_object(Bucket=self.bucket, Key=key).get("Metadata", {})
+            self._captions[key] = unquote(meta.get("caption", ""))
+        return self._captions[key]
 
     def list(self, room: str, limit: int = 100) -> list[StoredFile]:
+        # S3 lists keys in name order, and names start with a random uuid, so
+        # read every page (up to MAX_LISTED) before picking the newest.
         prefix = self._prefix(room)
-        resp = self.s3.list_objects_v2(Bucket=self.bucket, Prefix=prefix, MaxKeys=limit)
         files = []
-        for obj in resp.get("Contents", []):
-            file_id = obj["Key"][len(prefix):]
-            name = file_id.split("/", 1)[-1]
-            files.append(
-                StoredFile(
-                    id=file_id,
-                    name=name,
-                    size=obj["Size"],
-                    last_modified=obj["LastModified"].isoformat(),
-                    is_image=is_image(name),
+        pages = self.s3.get_paginator("list_objects_v2").paginate(
+            Bucket=self.bucket, Prefix=prefix, PaginationConfig={"MaxItems": MAX_LISTED}
+        )
+        for page in pages:
+            for obj in page.get("Contents", []):
+                files.append(
+                    describe(obj["Key"][len(prefix):], obj["Size"], obj["LastModified"], "")
                 )
-            )
-        return sorted(files, key=lambda f: f.last_modified, reverse=True)
+        files = newest_first(files, limit)
+        for f in files:
+            f.caption = self._caption(prefix + f.id)
+        return files
 
     def exists(self, room: str, file_id: str) -> bool:
         try:
@@ -132,4 +198,103 @@ class FileStore:
         return self.s3.generate_presigned_url("get_object", Params=params, ExpiresIn=expires)
 
     def delete(self, room: str, file_id: str) -> None:
-        self.s3.delete_object(Bucket=self.bucket, Key=self._prefix(room) + file_id)
+        key = self._prefix(room) + file_id
+        self.s3.delete_object(Bucket=self.bucket, Key=key)
+        self._captions.pop(key, None)
+
+
+class LocalStore:
+    """Files in a folder on this computer, for running CloudDrop with no cloud account.
+
+    data/rooms/<CODE>/<uuid>/<name> holds the file and data/rooms/<CODE>/<uuid>.json
+    its caption. The web service streams files itself (see /api/rooms/.../raw/...).
+    """
+
+    local = True
+
+    def __init__(self, root: str | Path, lifetime: int = LIFETIME_SECONDS, clock=time.time):
+        self.root = Path(root)
+        self.lifetime = lifetime
+        self.clock = clock
+        (self.root / "rooms").mkdir(parents=True, exist_ok=True)
+
+    def _room_dir(self, room: str) -> Path:
+        return self.root / "rooms" / room
+
+    def path(self, room: str, file_id: str) -> Path:
+        # file_id has already passed FILE_ID_PATTERN, so it cannot contain "..".
+        return self._room_dir(room) / file_id
+
+    def ping(self) -> bool:
+        return os.access(self.root / "rooms", os.W_OK)
+
+    def sweep(self) -> None:
+        """Delete files older than the lifetime, then empty rooms."""
+        cutoff = self.clock() - self.lifetime
+        for room_dir in (self.root / "rooms").iterdir():
+            if not room_dir.is_dir():
+                continue
+            for item in room_dir.iterdir():
+                if item.is_dir() and item.stat().st_mtime < cutoff:
+                    shutil.rmtree(item, ignore_errors=True)
+                    item.with_suffix(".json").unlink(missing_ok=True)
+            if not any(room_dir.iterdir()):
+                room_dir.rmdir()
+
+    def put(
+        self, room: str, filename: str, data: bytes, content_type: str, caption: str = ""
+    ) -> StoredFile:
+        self.sweep()
+        name = safe_filename(filename)
+        uid = uuid.uuid4().hex
+        caption = clean_caption(caption)
+        folder = self._room_dir(room) / uid
+        folder.mkdir(parents=True)
+        (folder / name).write_bytes(data)
+        (self._room_dir(room) / f"{uid}.json").write_text(
+            json.dumps({"caption": caption, "content_type": content_type or ""})
+        )
+        now = self.clock()
+        os.utime(folder, (now, now))
+        return describe(f"{uid}/{name}", len(data), datetime.fromtimestamp(now, timezone.utc), caption)
+
+    def _meta(self, room: str, uid: str) -> dict:
+        try:
+            return json.loads((self._room_dir(room) / f"{uid}.json").read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def list(self, room: str, limit: int = 100) -> list[StoredFile]:
+        self.sweep()
+        room_dir = self._room_dir(room)
+        if not room_dir.is_dir():
+            return []
+        files = []
+        for folder in room_dir.iterdir():
+            if not folder.is_dir():
+                continue
+            for f in folder.iterdir():
+                file_id = f"{folder.name}/{f.name}"
+                if not is_valid_file_id(file_id):
+                    continue
+                modified = datetime.fromtimestamp(folder.stat().st_mtime, timezone.utc)
+                caption = self._meta(room, folder.name).get("caption", "")
+                files.append(describe(file_id, f.stat().st_size, modified, caption))
+        return newest_first(files, limit)
+
+    def exists(self, room: str, file_id: str) -> bool:
+        return self.path(room, file_id).is_file()
+
+    def content_type(self, room: str, file_id: str) -> str:
+        return self._meta(room, file_id.split("/", 1)[0]).get("content_type", "")
+
+    def download_url(
+        self, room: str, file_id: str, expires: int = 300, attachment: bool = True
+    ) -> str:
+        url = f"/api/rooms/{room}/raw/{file_id}"
+        return url + "?download=1" if attachment else url
+
+    def delete(self, room: str, file_id: str) -> None:
+        uid = file_id.split("/", 1)[0]
+        shutil.rmtree(self._room_dir(room) / uid, ignore_errors=True)
+        (self._room_dir(room) / f"{uid}.json").unlink(missing_ok=True)

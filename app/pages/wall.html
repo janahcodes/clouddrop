@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CloudDrop wall · {{CODE}}</title>
+<style>
+  :root { --bg:#0b0d17; --panel:#141829; --text:#f2f3f8; --muted:#9aa1b8; --accent:#8b85ff; --line:#262b42; }
+  * { box-sizing:border-box; }
+  html, body { height:100%; }
+  body { margin:0; background:var(--bg); color:var(--text); overflow:hidden;
+         font:16px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif; display:flex; }
+  aside { width:min(30vw, 380px); flex:none; padding:4vh 2.4vw; background:var(--panel);
+          border-right:1px solid var(--line); display:flex; flex-direction:column; gap:2.4vh; }
+  .brand { display:flex; align-items:center; gap:10px; font-weight:700; font-size:20px; }
+  .logo { width:34px; height:34px; border-radius:9px; background:var(--accent); display:grid; place-items:center; }
+  aside h1 { margin:0; font-size:clamp(26px, 2.6vw, 42px); line-height:1.1; letter-spacing:-.02em; }
+  .qr { background:transparent; border:2px solid var(--line); border-radius:18px; padding:14px; }
+  .qr img { width:100%; display:block; }
+  .code { font:700 clamp(28px, 3vw, 46px)/1 ui-monospace,monospace; letter-spacing:.2em; }
+  .link { color:var(--muted); font-size:15px; word-break:break-all; }
+  .stats { margin-top:auto; color:var(--muted); font-size:15px; display:flex; flex-direction:column; gap:6px; }
+  .hostbar { display:none; gap:8px; flex-wrap:wrap; }
+  .hostbar.on { display:flex; }
+  .btn { border:1px solid var(--line); background:transparent; color:var(--text); border-radius:8px;
+         padding:6px 12px; font:inherit; font-size:14px; cursor:pointer; }
+  .btn:hover { border-color:var(--accent); color:var(--accent); }
+  main { flex:1; min-width:0; padding:3vh 2vw; overflow:hidden; display:flex; flex-direction:column; gap:2vh; }
+  #spot { flex:0 0 48vh; display:none; gap:2vw; align-items:stretch; }
+  #spot.on { display:flex; }
+  #spot { overflow:hidden; }
+  #spot .tile { flex:1; height:100%; margin:0; display:flex; flex-direction:column; }
+  #spot .tile img { flex:1; min-height:0; width:100%; object-fit:contain; background:#000; }
+  #spot .tile .cap { font-size:22px; }
+  #feed { flex:1; columns:4 220px; column-gap:1.4vw; overflow:hidden; }
+  .tile { break-inside:avoid; margin:0 0 1.4vw; border-radius:14px; overflow:hidden; background:var(--panel);
+          border:1px solid var(--line); position:relative; animation:pop .6s ease-out; }
+  @keyframes pop { from { opacity:0; transform:scale(.92) translateY(12px); } to { opacity:1; transform:none; } }
+  .tile img { width:100%; display:block; }
+  .tile .cap { padding:10px 14px; font-size:17px; }
+  .tile .cap:empty { display:none; }
+  .tile.voice { padding:18px 16px 14px; background:linear-gradient(135deg,#2a2560,#15203f); }
+  .voice .row { display:flex; align-items:center; gap:12px; font-weight:600; font-size:18px; }
+  .mic { width:46px; height:46px; border-radius:50%; background:var(--accent); display:grid; place-items:center;
+         font-size:22px; flex:none; }
+  .bars { display:flex; gap:3px; align-items:center; height:28px; flex:1; }
+  .bars i { width:4px; border-radius:2px; background:#c9c6ff; opacity:.75; }
+  .voice audio { width:100%; margin-top:12px; height:36px; }
+  .voice .cap { padding:10px 0 0; }
+  .when { color:var(--muted); font-size:13px; padding:0 14px 10px; }
+  .voice .when { padding:6px 0 0; }
+  .hide { position:absolute; top:8px; right:8px; display:none; background:#000a; }
+  body.is-host .tile:hover .hide { display:block; }
+  .empty { margin:auto; text-align:center; color:var(--muted); font-size:22px; max-width:520px; }
+  .empty b { color:var(--text); display:block; font-size:34px; margin-bottom:8px; }
+  @media (max-width:760px) { body { flex-direction:column; overflow:auto; } aside { width:auto; } #spot { flex-basis:30vh; } }
+</style></head>
+<body>
+<aside>
+  <div class="brand"><div class="logo">&#9729;</div>CloudDrop</div>
+  <h1>Add your photos and voice notes</h1>
+  <div class="qr"><img src="/r/{{CODE}}/qr.svg?dark=1" alt="QR code that opens this room"></div>
+  <div>
+    <div class="code">{{CODE}}</div>
+    <div class="link">or open {{LINK}}</div>
+  </div>
+  <div class="hostbar" id="hostbar">
+    <button class="btn" id="full">Full screen (F)</button>
+    <a class="btn" href="/r/{{CODE}}" style="text-decoration:none">Add from here</a>
+  </div>
+  <div class="stats"><span id="count">Waiting for the first photo</span><span>Everything disappears after 24 hours</span></div>
+</aside>
+<main>
+  <section id="spot"></section>
+  <section id="feed"></section>
+  <div class="empty" id="empty"><b>The wall is ready.</b>Scan the code with a phone camera. Photos and voice notes show up here within a few seconds.</div>
+</main>
+<script>
+const ROOM = "{{CODE}}", api = "/api/rooms/" + ROOM + "/files";
+const HOST_KEY = localStorage.getItem("host:" + ROOM);
+const spot = document.getElementById("spot"), feed = document.getElementById("feed"),
+      empty = document.getElementById("empty"), count = document.getElementById("count");
+const tiles = new Map();   // file id -> element, so nothing already on screen is redrawn
+
+if (HOST_KEY) { document.body.classList.add("is-host"); document.getElementById("hostbar").classList.add("on"); }
+const full = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+document.getElementById("full").onclick = full;
+document.addEventListener("keydown", e => { if (e.key === "f" || e.key === "F") full(); });
+
+function ago(iso) {
+  const s = Math.max(0, (Date.now() - new Date(iso)) / 1000);
+  return s < 60 ? "just now" : s < 3600 ? Math.floor(s / 60) + " min ago" : Math.floor(s / 3600) + " h ago";
+}
+
+// A fixed pattern of bars from the file id, so each voice note looks a little different.
+function bars(id) {
+  let h = 0, out = "";
+  for (let i = 0; i < 28; i++) { h = (h * 31 + id.charCodeAt(i % id.length)) % 997; out += `<i style="height:${6 + h % 22}px"></i>`; }
+  return out;
+}
+
+function tile(f) {
+  const el = document.createElement("figure");
+  el.className = "tile" + (f.is_audio ? " voice" : "");
+  if (f.is_image) {
+    const img = document.createElement("img");
+    img.src = f.preview;
+    img.alt = f.caption || "Photo from a guest";
+    el.append(img);
+  } else {
+    el.innerHTML = `<div class="row"><div class="mic">&#127908;</div><div class="bars">${bars(f.id)}</div></div>`;
+    const audio = document.createElement("audio");
+    audio.controls = true;
+    audio.preload = "none";
+    audio.src = f.preview;
+    el.append(audio);
+  }
+  const cap = document.createElement("figcaption");
+  cap.className = "cap";
+  cap.textContent = f.caption;
+  const when = document.createElement("div");
+  when.className = "when";
+  when.dataset.time = f.last_modified;
+  when.textContent = ago(f.last_modified);
+  el.append(cap, when);
+  if (HOST_KEY) {
+    const hide = document.createElement("button");
+    hide.className = "btn hide";
+    hide.textContent = "Take down";
+    hide.onclick = async () => {
+      if (!confirm("Take this down for everyone?")) return;
+      await fetch(f.download, { method: "DELETE", headers: { "X-Host-Key": HOST_KEY } });
+      load();
+    };
+    el.append(hide);
+  }
+  return el;
+}
+
+async function load() {
+  let files;
+  try { files = await (await fetch(api)).json(); } catch { return; }   // keep showing what we have
+  files = files.filter(f => f.is_image || f.is_audio);
+  const ids = new Set(files.map(f => f.id));
+  for (const [id, el] of tiles) if (!ids.has(id)) { el.remove(); tiles.delete(id); }
+  // Newest first: the newest photo gets the big spot, everything else goes in the grid.
+  for (const f of [...files].reverse()) {
+    if (tiles.has(f.id)) continue;
+    const el = tile(f);
+    tiles.set(f.id, el);
+    feed.prepend(el);
+  }
+  const newestPhoto = files.find(f => f.is_image);
+  const current = spot.firstElementChild;
+  if (newestPhoto && (!current || current.dataset.id !== newestPhoto.id)) {
+    const big = tile(newestPhoto);
+    big.dataset.id = newestPhoto.id;
+    spot.replaceChildren(big);
+  } else if (!newestPhoto) spot.replaceChildren();
+  spot.classList.toggle("on", !!newestPhoto);
+  if (newestPhoto) tiles.get(newestPhoto.id).style.display = "none";
+  for (const [id, el] of tiles) if (!newestPhoto || id !== newestPhoto.id) el.style.display = "";
+  empty.style.display = files.length ? "none" : "";
+  const photos = files.filter(f => f.is_image).length, notes = files.length - photos;
+  count.textContent = files.length ? `${photos} photo${photos === 1 ? "" : "s"} · ${notes} voice note${notes === 1 ? "" : "s"}` : "Waiting for the first photo";
+  document.querySelectorAll(".when").forEach(w => w.textContent = ago(w.dataset.time));
+}
+
+load();
+setInterval(load, 2000);
+</script>
+</body></html>
