@@ -103,12 +103,13 @@ The Route 53 hosted zone is made by hand; delete it in the console if you no lon
 ```
 
 Every API test runs twice, against S3 (faked in memory with moto, so no AWS account is touched) and
-against a folder on disk: 54 tests, covering host keys, captions, voice notes, the 24-hour sweep,
-newest-first listing, and that uploaded web pages are never opened on the site.
+against a folder on disk: 58 tests, covering host keys, captions, voice notes, the 24-hour sweep,
+newest-first listing, guests uploading while walls are open, and that uploaded web pages are never opened on the site.
 
 ## Limits
 
 - The wall shows what fits on the screen; older items slide off the bottom rather than scrolling.
+- Browsers that cannot draw iPhone HEIC photos (Chrome, for example) show a note instead of the photo.
 - Rooms have no password: anyone with the code can add to it (only the host can remove).
 - If the server's secret changes (on AWS, when the instance is replaced), old host keys stop
   working. Rooms only live a day, so this is rarely noticed.

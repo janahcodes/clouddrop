@@ -2,7 +2,7 @@
 
 Every file belongs to a room and is stored under "rooms/<CODE>/<id>", where
 <id> is "<uuid>/<safe-filename>". Files are deleted one day after upload: in
-S3 by a lifecycle rule, on disk by a sweep that runs on every upload and listing.
+S3 by a lifecycle rule, on disk by a sweep, at most once a minute.
 
 Both stores have the same methods, so the web service does not care which one
 it talks to. With S3 the service never handles AWS keys: boto3 picks up
@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import shutil
+import threading
 import time
 import unicodedata
 import uuid
@@ -67,7 +68,14 @@ def safe_filename(name: str) -> str:
     """Strip directories and unsafe characters from a client-supplied name."""
     base = name.replace("\\", "/").split("/")[-1].strip()
     cleaned = UNSAFE_CHARS.sub("_", base).strip("._")
-    return (cleaned or "file")[:128]
+    cleaned = cleaned or "file"
+    if len(cleaned) <= 128:
+        return cleaned
+    # Shorten the middle, not the end: without ".jpg" a photo would not count as a photo.
+    stem, dot, ext = cleaned.rpartition(".")
+    if dot and len(ext) <= 10:
+        return stem[: 127 - len(ext)] + dot + ext
+    return cleaned[:128]
 
 
 def clean_caption(text: str | None) -> str:
@@ -208,6 +216,11 @@ class LocalStore:
 
     data/rooms/<CODE>/<uuid>/<name> holds the file and data/rooms/<CODE>/<uuid>.json
     its caption. The web service streams files itself (see /api/rooms/.../raw/...).
+
+    Many guests upload while a wall lists the room, so a file is written in
+    data/incoming/ first and moved into the room when it is complete. A lock keeps
+    adding, deleting and sweeping apart. Listing takes no lock, so however many
+    walls are open, they never hold up an upload.
     """
 
     local = True
@@ -216,7 +229,11 @@ class LocalStore:
         self.root = Path(root)
         self.lifetime = lifetime
         self.clock = clock
+        self._lock = threading.Lock()
+        self._swept = None
         (self.root / "rooms").mkdir(parents=True, exist_ok=True)
+        shutil.rmtree(self.root / "incoming", ignore_errors=True)   # unfinished uploads from last time
+        (self.root / "incoming").mkdir()
 
     def _room_dir(self, room: str) -> Path:
         return self.root / "rooms" / room
@@ -229,17 +246,22 @@ class LocalStore:
         return os.access(self.root / "rooms", os.W_OK)
 
     def sweep(self) -> None:
-        """Delete files older than the lifetime, then empty rooms."""
-        cutoff = self.clock() - self.lifetime
-        for room_dir in (self.root / "rooms").iterdir():
-            if not room_dir.is_dir():
-                continue
-            for item in room_dir.iterdir():
-                if item.is_dir() and item.stat().st_mtime < cutoff:
-                    shutil.rmtree(item, ignore_errors=True)
-                    item.with_suffix(".json").unlink(missing_ok=True)
-            if not any(room_dir.iterdir()):
-                room_dir.rmdir()
+        """Delete files older than the lifetime, then empty rooms. At most once a minute."""
+        now = self.clock()
+        if self._swept is not None and now - self._swept < 60:
+            return
+        self._swept = now
+        cutoff = now - self.lifetime
+        with self._lock:
+            for room_dir in (self.root / "rooms").iterdir():
+                if not room_dir.is_dir():
+                    continue
+                for item in list(room_dir.iterdir()):
+                    if item.is_dir() and item.stat().st_mtime < cutoff:
+                        shutil.rmtree(item, ignore_errors=True)
+                        item.with_suffix(".json").unlink(missing_ok=True)
+                if not any(room_dir.iterdir()):
+                    room_dir.rmdir()
 
     def put(
         self, room: str, filename: str, data: bytes, content_type: str, caption: str = ""
@@ -248,14 +270,18 @@ class LocalStore:
         name = safe_filename(filename)
         uid = uuid.uuid4().hex
         caption = clean_caption(caption)
-        folder = self._room_dir(room) / uid
-        folder.mkdir(parents=True)
-        (folder / name).write_bytes(data)
-        (self._room_dir(room) / f"{uid}.json").write_text(
-            json.dumps({"caption": caption, "content_type": content_type or ""})
-        )
+        arriving = self.root / "incoming" / uid
+        arriving.mkdir()
+        (arriving / name).write_bytes(data)
         now = self.clock()
-        os.utime(folder, (now, now))
+        with self._lock:
+            room_dir = self._room_dir(room)
+            room_dir.mkdir(exist_ok=True)
+            (room_dir / f"{uid}.json").write_text(
+                json.dumps({"caption": caption, "content_type": content_type or ""})
+            )
+            arriving.rename(room_dir / uid)
+            os.utime(room_dir / uid, (now, now))
         return describe(f"{uid}/{name}", len(data), datetime.fromtimestamp(now, timezone.utc), caption)
 
     def _meta(self, room: str, uid: str) -> dict:
@@ -266,20 +292,26 @@ class LocalStore:
 
     def list(self, room: str, limit: int = 100) -> list[StoredFile]:
         self.sweep()
-        room_dir = self._room_dir(room)
-        if not room_dir.is_dir():
-            return []
+        cutoff = self.clock() - self.lifetime
         files = []
-        for folder in room_dir.iterdir():
-            if not folder.is_dir():
-                continue
-            for f in folder.iterdir():
-                file_id = f"{folder.name}/{f.name}"
-                if not is_valid_file_id(file_id):
-                    continue
-                modified = datetime.fromtimestamp(folder.stat().st_mtime, timezone.utc)
+        try:
+            folders = [f for f in self._room_dir(room).iterdir() if f.is_dir()]
+        except FileNotFoundError:
+            return []
+        for folder in folders:
+            try:
+                # Caption first: deleting removes the file first, so if the file is
+                # still there afterwards, the caption we read was real.
                 caption = self._meta(room, folder.name).get("caption", "")
-                files.append(describe(file_id, f.stat().st_size, modified, caption))
+                modified = folder.stat().st_mtime
+                found = [(f.name, f.stat().st_size) for f in folder.iterdir()]
+            except FileNotFoundError:
+                continue   # deleted while we were looking
+            for name, size in found:
+                file_id = f"{folder.name}/{name}"
+                if modified >= cutoff and is_valid_file_id(file_id):
+                    when = datetime.fromtimestamp(modified, timezone.utc)
+                    files.append(describe(file_id, size, when, caption))
         return newest_first(files, limit)
 
     def exists(self, room: str, file_id: str) -> bool:
@@ -296,5 +328,6 @@ class LocalStore:
 
     def delete(self, room: str, file_id: str) -> None:
         uid = file_id.split("/", 1)[0]
-        shutil.rmtree(self._room_dir(room) / uid, ignore_errors=True)
-        (self._room_dir(room) / f"{uid}.json").unlink(missing_ok=True)
+        with self._lock:
+            shutil.rmtree(self._room_dir(room) / uid, ignore_errors=True)
+            (self._room_dir(room) / f"{uid}.json").unlink(missing_ok=True)

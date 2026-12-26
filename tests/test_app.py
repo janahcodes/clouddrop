@@ -2,6 +2,7 @@
 (replaced by moto's in-memory fake, so no real AWS account is touched) and
 once against a folder on disk."""
 
+import threading
 import time
 
 import boto3
@@ -14,6 +15,7 @@ from app.storage import (
     FileStore,
     LocalStore,
     clean_caption,
+    is_image,
     is_valid_file_id,
     is_valid_room,
     new_room_code,
@@ -316,3 +318,59 @@ def test_s3_listing_finds_the_newest_beyond_the_first_page(client, room, store, 
 def test_clean_caption():
     assert clean_caption(None) == ""
     assert clean_caption("a\tb\x00c") == "a b c"
+
+
+def test_long_photo_name_is_still_a_photo():
+    name = safe_filename("holiday " * 30 + ".jpg")
+    assert len(name) == 128 and is_image(name)
+    assert len(safe_filename("a" * 300)) == 128
+    assert len(safe_filename("a." + "b" * 300)) == 128
+
+
+def test_iphone_photo_is_sent_as_a_picture(store, client, room):
+    if not store.local:
+        pytest.skip("local only")
+    up = upload(client, room, "IMG_1.HEIC", b"data", kind="image/heic").json()
+    res = client.get(f"/api/rooms/{room}/files/{up['id']}?inline=1")
+    assert res.headers["content-type"] == "image/heic"
+
+
+def test_uploading_while_a_wall_is_open(tmp_path):
+    """Guests upload and the host deletes while walls keep listing the same room."""
+    store = LocalStore(tmp_path)
+    photo, problems, done = b"x" * 200_000, [], threading.Event()
+
+    def wall():
+        while not done.is_set():
+            try:
+                for f in store.list("ABC234"):
+                    if f.caption != "hello" or f.size != len(photo):
+                        problems.append("seen before it was complete")
+            except Exception as err:
+                problems.append(repr(err))
+
+    def guest():
+        for _ in range(40):
+            try:
+                f = store.put("ABC234", "a.jpg", photo, "image/jpeg", "hello")
+                store.delete("ABC234", f.id)
+            except Exception as err:
+                problems.append(repr(err))
+
+    walls = [threading.Thread(target=wall) for _ in range(2)]
+    guests = [threading.Thread(target=guest) for _ in range(4)]
+    for t in walls + guests:
+        t.start()
+    for t in guests:
+        t.join()
+    done.set()
+    for t in walls:
+        t.join()
+    assert not problems, f"{len(problems)} problems, first: {problems[0]}"
+
+
+def test_unfinished_upload_is_cleaned_up_at_start(tmp_path):
+    LocalStore(tmp_path)
+    (tmp_path / "incoming" / "half").mkdir()
+    LocalStore(tmp_path)
+    assert not list((tmp_path / "incoming").iterdir())

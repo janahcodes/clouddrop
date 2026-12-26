@@ -35,6 +35,7 @@
           border:1px solid var(--line); position:relative; animation:pop .6s ease-out; }
   @keyframes pop { from { opacity:0; transform:scale(.92) translateY(12px); } to { opacity:1; transform:none; } }
   .tile img { width:100%; display:block; }
+  .noshow { padding:22px 16px; color:var(--muted); }
   .tile .cap { padding:10px 14px; font-size:17px; }
   .tile .cap:empty { display:none; }
   .tile.voice { padding:18px 16px 14px; background:linear-gradient(135deg,#2a2560,#15203f); }
@@ -79,6 +80,7 @@ const HOST_KEY = localStorage.getItem("host:" + ROOM);
 const spot = document.getElementById("spot"), feed = document.getElementById("feed"),
       empty = document.getElementById("empty"), count = document.getElementById("count");
 const tiles = new Map();   // file id -> element, so nothing already on screen is redrawn
+const unshowable = new Set();   // photos this browser cannot draw, like iPhone HEIC files in Chrome
 
 if (HOST_KEY) { document.body.classList.add("is-host"); document.getElementById("hostbar").classList.add("on"); }
 const full = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
@@ -104,6 +106,17 @@ function tile(f) {
     const img = document.createElement("img");
     img.src = f.preview;
     img.alt = f.caption || "Photo from a guest";
+    let tries = 0;
+    img.onerror = () => {
+      // Maybe the network blinked: try once more, then give the big spot to a photo that works.
+      if (!tries++) { setTimeout(() => { img.src = f.preview + "&again=1"; }, 1500); return; }
+      const note = document.createElement("div");
+      note.className = "noshow";
+      note.textContent = "A photo arrived that this screen can't show. It can still be downloaded from the room page.";
+      img.replaceWith(note);
+      unshowable.add(f.id);
+      load();
+    };
     el.append(img);
   } else {
     el.innerHTML = `<div class="row"><div class="mic">&#127908;</div><div class="bars">${bars(f.id)}</div></div>`;
@@ -148,7 +161,7 @@ async function load() {
     tiles.set(f.id, el);
     feed.prepend(el);
   }
-  const newestPhoto = files.find(f => f.is_image);
+  const newestPhoto = files.find(f => f.is_image && !unshowable.has(f.id));
   const current = spot.firstElementChild;
   if (newestPhoto && (!current || current.dataset.id !== newestPhoto.id)) {
     const big = tile(newestPhoto);

@@ -68,7 +68,7 @@ MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", 10 * 1024 * 1024))
 # Files on this computer are shown in the page only if they are pictures or
 # sound. Anything else (HTML, SVG, scripts) is always downloaded, never opened,
 # so an upload cannot run code on this site.
-INLINE_EXTENSIONS = {"jpg", "jpeg", "png", "gif", "webp", "avif"} | AUDIO_EXTENSIONS
+INLINE_EXTENSIONS = {"jpg", "jpeg", "png", "gif", "webp", "avif", "heic"} | AUDIO_EXTENSIONS
 
 app = FastAPI(title="CloudDrop")
 
@@ -186,6 +186,8 @@ def raw_file(code: str, file_id: str, download: bool = False, store=Depends(get_
     media_type = (mimetypes.guess_type(name)[0] or "application/octet-stream") if show else None
     if show and extension(name) == "webm":
         media_type = "audio/webm"
+    if show and extension(name) == "heic":
+        media_type = "image/heic"      # iPhone photos; Python's own list may not know them
     headers = {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox"}
     return FileResponse(
         store.path(room, file_id),
