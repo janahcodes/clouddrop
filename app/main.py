@@ -49,11 +49,13 @@ from fastapi.responses import (
     Response,
 )
 
+from app.photos import clean_photo
 from app.storage import (
     AUDIO_EXTENSIONS,
     FileStore,
     LocalStore,
     extension,
+    is_image,
     is_valid_file_id,
     is_valid_room,
     new_room_code,
@@ -162,6 +164,8 @@ async def upload_file(
         raise HTTPException(status_code=400, detail="empty file")
     if len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="file too large (max 10 MB)")
+    if is_image(file.filename or ""):
+        data = clean_photo(data)      # guests share the picture, not where it was taken
     stored = store.put(room, file.filename or "file", data, file.content_type, caption)
     log.info("uploaded room=%s id=%s bytes=%d", room, stored.id, stored.size)
     return stored.__dict__

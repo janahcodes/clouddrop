@@ -23,6 +23,9 @@ The same rooms also move files between your own phone and laptop.
 - **Only the host can take things down.** Whoever starts the room gets a host key, kept in that
   browser. Guests can add, but a delete without the key is refused, so nobody can remove someone
   else's photo from the wall.
+- **Photos leave their secrets behind.** A phone can write the exact place, time and camera inside a
+  photo. CloudDrop removes them on arrival, so a guest who downloads your photo cannot see where it
+  was taken. The picture itself is not compressed again.
 - **Runs on a laptop for free, or on AWS.** With no cloud settings, files go in a `data/` folder and
   are swept after 24 hours. With `BUCKET_NAME` set they go to a private S3 bucket, where a lifecycle
   rule deletes them after a day.
@@ -62,6 +65,9 @@ wall  ──every 2 s: "what's in room ABC234?"──▶ FastAPI ──▶ newes
   the key for one room is useless in another.
 - **Captions** are cleaned to one line of at most 140 characters. In S3 they travel as object
   metadata and are read once per file, then remembered.
+- **Hidden photo details** are taken out in `app/photos.py` by walking through the parts of a JPEG,
+  PNG or WebP file and copying only what is needed to draw it, plus which way up it goes. In HEIC
+  and AVIF files the place is overwritten with zeros instead.
 - **Uploads can't run code on the site.** When files are served from the laptop, only pictures and
   sound are ever shown in the page, with the type taken from the file name, not from what the
   uploader claimed. Anything else (HTML, SVG, scripts) is always downloaded, with `nosniff` and a
@@ -103,13 +109,16 @@ The Route 53 hosted zone is made by hand; delete it in the console if you no lon
 ```
 
 Every API test runs twice, against S3 (faked in memory with moto, so no AWS account is touched) and
-against a folder on disk: 58 tests, covering host keys, captions, voice notes, the 24-hour sweep,
+against a folder on disk: 77 tests, covering host keys, hidden photo details, captions, voice notes, the 24-hour sweep,
 newest-first listing, guests uploading while walls are open, and that uploaded web pages are never opened on the site.
 
 ## Limits
 
 - The wall shows what fits on the screen; older items slide off the bottom rather than scrolling.
 - Browsers that cannot draw iPhone HEIC photos (Chrome, for example) show a note instead of the photo.
+- HEIC and AVIF photos lose their place, but keep the time and the camera model. Other files (videos,
+  PDFs, voice notes, GIFs) are stored exactly as sent, with whatever is inside them. A photo's extra
+  parts, such as a live clip or HDR layer stored behind the picture, are dropped too.
 - Rooms have no password: anyone with the code can add to it (only the host can remove).
 - If the server's secret changes (on AWS, when the instance is replaced), old host keys stop
   working. Rooms only live a day, so this is rarely noticed.
@@ -120,6 +129,7 @@ newest-first listing, guests uploading while walls are open, and that uploaded w
 
 ```
 app/main.py       web service: rooms, uploads, host keys, the wall
+app/photos.py     removes place, time and camera details from photos
 app/storage.py    S3 store and on-disk store with the same methods
 app/pages/        the home, room and wall pages (HTML, CSS, a little JavaScript)
 infra/            Terraform: EC2, security group, S3 + lifecycle, IAM role, Route 53

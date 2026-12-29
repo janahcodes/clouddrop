@@ -374,3 +374,22 @@ def test_unfinished_upload_is_cleaned_up_at_start(tmp_path):
     (tmp_path / "incoming" / "half").mkdir()
     LocalStore(tmp_path)
     assert not list((tmp_path / "incoming").iterdir())
+
+
+def test_a_guest_cannot_find_out_where_a_photo_was_taken(client, room, store):
+    from tests.test_photos import SECRETS, photo
+
+    made = upload(client, room, name="party.jpg", data=photo("JPEG"), kind="image/jpeg").json()
+    if store.local:
+        saved = client.get(f"/api/rooms/{room}/files/{made['id']}").content
+    else:
+        saved = store.s3.get_object(Bucket=BUCKET, Key=f"rooms/{room}/{made['id']}")["Body"].read()
+    assert saved.startswith(b"\xff\xd8") and len(saved) == made["size"]
+    assert not [s for s in SECRETS if s in saved]
+
+
+def test_files_that_are_not_photos_arrive_exactly_as_sent(client, room, store):
+    from tests.test_photos import photo
+
+    data = photo("JPEG")      # named as a plain file, so it is a file transfer, not a wall photo
+    assert upload(client, room, name="backup.bin", data=data).json()["size"] == len(data)
