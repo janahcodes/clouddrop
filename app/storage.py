@@ -211,6 +211,10 @@ class FileStore:
         self._captions.pop(key, None)
 
 
+class StoreFull(Exception):
+    """This computer already holds as much as it was told to keep."""
+
+
 class LocalStore:
     """Files in a folder on this computer, for running CloudDrop with no cloud account.
 
@@ -225,9 +229,16 @@ class LocalStore:
 
     local = True
 
-    def __init__(self, root: str | Path, lifetime: int = LIFETIME_SECONDS, clock=time.time):
+    def __init__(
+        self,
+        root: str | Path,
+        lifetime: int = LIFETIME_SECONDS,
+        clock=time.time,
+        max_bytes: int = 0,
+    ):
         self.root = Path(root)
         self.lifetime = lifetime
+        self.max_bytes = max_bytes      # 0: no limit (a laptop); a public server sets one
         self.clock = clock
         self._lock = threading.Lock()
         self._swept = None
@@ -263,10 +274,15 @@ class LocalStore:
                 if not any(room_dir.iterdir()):
                     room_dir.rmdir()
 
+    def used_bytes(self) -> int:
+        return sum(f.stat().st_size for f in (self.root / "rooms").rglob("*") if f.is_file())
+
     def put(
         self, room: str, filename: str, data: bytes, content_type: str, caption: str = ""
     ) -> StoredFile:
         self.sweep()
+        if self.max_bytes and self.used_bytes() + len(data) > self.max_bytes:
+            raise StoreFull()
         name = safe_filename(filename)
         uid = uuid.uuid4().hex
         caption = clean_caption(caption)

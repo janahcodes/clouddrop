@@ -1,0 +1,20 @@
+# Free web service on Render, built from this repo. No AWS account: files go on
+# the service's own disk, are deleted after 24 hours, and vanish on a restart.
+services:
+  - type: web
+    name: clouddrop
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    # --proxy-headers: Render's front door speaks https, so links and QR codes must too.
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips '*'
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: DATA_DIR
+        value: /tmp/clouddrop
+      - key: MAX_STORED_BYTES
+        value: "200000000"
+      - key: CLOUDDROP_SECRET
+        generateValue: true

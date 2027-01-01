@@ -46,6 +46,14 @@ Browsers only allow the microphone on a secure (https) page or on the computer's
 So on a plain `http://192.168...` link, guests can send photos but not voice notes; the AWS setup
 below serves https, where both work.
 
+## Run it free on Render
+
+[render.yaml](render.yaml) describes a free Render web service built from this repo: in Render,
+choose **New → Blueprint**, pick the repo, and apply. It serves https, so voice notes work, and it
+keeps files on the service's own disk (200 MB at most, deleted after 24 hours). On the free plan the
+service sleeps after 15 minutes without visitors and takes about a minute to wake, and a restart
+empties every room. A [Dockerfile](Dockerfile) does the same for hosts that run containers.
+
 ## How it works
 
 ```
@@ -132,6 +140,8 @@ app/main.py       web service: rooms, uploads, host keys, the wall
 app/photos.py     removes place, time and camera details from photos
 app/storage.py    S3 store and on-disk store with the same methods
 app/pages/        the home, room and wall pages (HTML, CSS, a little JavaScript)
+render.yaml       free Render web service (no AWS)
+Dockerfile        the same as one container
 infra/            Terraform: EC2, security group, S3 + lifecycle, IAM role, Route 53
 tests/            pytest suite
 docs/             architecture diagram, cost estimate, screenshots

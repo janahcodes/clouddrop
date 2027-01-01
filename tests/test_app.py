@@ -304,6 +304,30 @@ def test_local_files_expire_after_a_day(tmp_path):
     assert not (tmp_path / "rooms" / "ABCDEF").exists()
 
 
+def test_full_server_refuses_uploads_until_old_files_expire(tmp_path):
+    now = [1_000_000.0]
+    store = LocalStore(tmp_path, clock=lambda: now[0], max_bytes=1000)
+    app.dependency_overrides[get_store] = lambda: store
+    app.dependency_overrides[get_secret] = lambda: SECRET
+    try:
+        client = TestClient(app)
+        code = client.post("/api/rooms").json()["code"]
+        assert upload(client, code, data=b"x" * 800).status_code == 201
+        full = upload(client, code, data=b"y" * 300)
+        assert full.status_code == 507
+        assert "full" in full.json()["detail"]
+        now[0] += 25 * 3600              # the first file is gone, so there is room again
+        assert upload(client, code, data=b"y" * 300).status_code == 201
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_laptop_store_has_no_limit_by_default(tmp_path):
+    store = LocalStore(tmp_path)
+    store.put("ABCDEF", "big.bin", b"z" * 50_000, "application/octet-stream")
+    assert store.max_bytes == 0 and store.used_bytes() >= 50_000
+
+
 def test_s3_listing_finds_the_newest_beyond_the_first_page(client, room, store, s3_only):
     # S3 returns keys in name order (random uuids), 1000 per page at most; the
     # newest file must still come first even when it sorts last by name.

@@ -54,6 +54,7 @@ from app.storage import (
     AUDIO_EXTENSIONS,
     FileStore,
     LocalStore,
+    StoreFull,
     extension,
     is_image,
     is_valid_file_id,
@@ -82,7 +83,7 @@ def get_store() -> FileStore | LocalStore:
         return FileStore(bucket=bucket, region=os.environ.get("AWS_REGION", "us-east-2"))
     root = os.environ.get("DATA_DIR", "data")
     log.info("BUCKET_NAME not set: storing files in %s on this computer", os.path.abspath(root))
-    return LocalStore(root)
+    return LocalStore(root, max_bytes=int(os.environ.get("MAX_STORED_BYTES", 0)))
 
 
 @lru_cache
@@ -166,7 +167,10 @@ async def upload_file(
         raise HTTPException(status_code=413, detail="file too large (max 10 MB)")
     if is_image(file.filename or ""):
         data = clean_photo(data)      # guests share the picture, not where it was taken
-    stored = store.put(room, file.filename or "file", data, file.content_type, caption)
+    try:
+        stored = store.put(room, file.filename or "file", data, file.content_type, caption)
+    except StoreFull:
+        raise HTTPException(status_code=507, detail="storage is full, try again later")
     log.info("uploaded room=%s id=%s bytes=%d", room, stored.id, stored.size)
     return stored.__dict__
 
