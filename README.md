@@ -7,6 +7,9 @@ install, and everything disappears after 24 hours.
 
 The same rooms also move files between your own phone and laptop.
 
+**Try it live: https://clouddrop-y45b.onrender.com** (free hosting: if nobody has used it for 15
+minutes, the first visit takes about a minute to wake it up.)
+
 | The wall, on a big screen | A guest's phone |
 |---|---|
 | ![Live wall with a QR code, the newest photo large, a voice note and an older photo](docs/images/wall.jpg) | ![Phone page with a caption box, a voice-note button and the room's items](docs/images/phone.jpg) |
