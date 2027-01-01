@@ -9,6 +9,13 @@ Two ways to use a room:
 Files live in S3 (when BUCKET_NAME is set) or in a folder on this computer, and
 are deleted automatically after 24 hours.
 
+A room can also be a time capsule: it stays sealed until a chosen time. Guests
+can add to it, but nobody (the host included) can see or download anything
+inside until it opens. It then stays open for 1, 7 or 30 days, and is deleted.
+
+Any open room can be saved as a keepsake: one zip with every file and an
+album page that works offline.
+
 Whoever starts a room gets a host key (kept in that browser). Only the host can
 delete files, so a guest cannot remove other people's photos from the wall.
 
@@ -20,6 +27,9 @@ Endpoints
   GET    /health                            liveness (no dependencies)
   GET    /ready                             readiness (can we reach the storage?)
   POST   /api/rooms                         create a room: code and host key
+                                            (JSON opens_at, open_days, title: a capsule)
+  GET    /api/rooms/{code}                  what kind of room: plain, or a capsule and when it opens
+  GET    /api/rooms/{code}/keepsake.zip     every file and an offline album, in one zip
   GET    /api/rooms/{code}/files            list the room's files, newest first
   POST   /api/rooms/{code}/files            upload a file (multipart "file", optional "caption")
   GET    /api/rooms/{code}/files/{id}       302 to the file (?inline=1 to show instead of save)
@@ -36,6 +46,7 @@ import mimetypes
 import os
 import secrets
 import socket
+import time
 from functools import lru_cache
 from pathlib import Path
 
@@ -48,13 +59,21 @@ from fastapi.responses import (
     RedirectResponse,
     Response,
 )
+from pydantic import BaseModel
+from starlette.background import BackgroundTask
 
+from app import keepsake
 from app.photos import clean_photo
 from app.storage import (
     AUDIO_EXTENSIONS,
+    CAPSULE_MAX_DAYS,
+    CAPSULE_OPEN_DAYS,
+    MAX_LISTED,
+    Capsule,
     FileStore,
     LocalStore,
     StoreFull,
+    clean_title,
     extension,
     is_image,
     is_valid_file_id,
@@ -72,6 +91,9 @@ MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", 10 * 1024 * 1024))
 # sound. Anything else (HTML, SVG, scripts) is always downloaded, never opened,
 # so an upload cannot run code on this site.
 INLINE_EXTENSIONS = {"jpg", "jpeg", "png", "gif", "webp", "avif", "heic"} | AUDIO_EXTENSIONS
+KEEPSAKE_MAX_BYTES = int(os.environ.get("KEEPSAKE_MAX_BYTES", 1024 * 1024 * 1024))
+# A line for the home page, e.g. that a free demo forgets everything when it restarts.
+NOTICE = os.environ.get("CLOUDDROP_NOTICE", "")
 
 app = FastAPI(title="CloudDrop")
 
@@ -132,15 +154,95 @@ def ready(store=Depends(get_store)):
     return {"status": "ready"}
 
 
+def now(store) -> float:
+    return getattr(store, "clock", time.time)()
+
+
+class NewRoom(BaseModel):
+    opens_at: float | None = None     # unix time; set it to make a time capsule
+    open_days: int = 1
+    title: str = ""
+
+
+def capsule_info(capsule: Capsule, store) -> dict:
+    sealed = capsule.sealed(now(store))
+    return {
+        "title": capsule.title,
+        "opens_at": capsule.opens_at,
+        "closes_at": capsule.closes_at,
+        "open_days": capsule.open_days,
+        "sealed": sealed,
+    }
+
+
+def unsealed(room: str, store) -> None:
+    """Nobody sees inside a capsule before it opens, the host included."""
+    capsule = store.capsule(room)
+    if capsule and capsule.sealed(now(store)):
+        raise HTTPException(status_code=423, detail="this time capsule is still sealed")
+
+
 @app.post("/api/rooms", status_code=201)
-def create_room(secret: bytes = Depends(get_secret)):
+def create_room(
+    body: NewRoom | None = None, secret: bytes = Depends(get_secret), store=Depends(get_store)
+):
+    if body is None or body.opens_at is None:
+        code = new_room_code()
+        return {"code": code, "host_key": host_key(code, secret)}
+    max_days = int(os.environ.get("CAPSULE_MAX_DAYS", CAPSULE_MAX_DAYS))
+    wait = body.opens_at - now(store)
+    if wait < 60:
+        raise HTTPException(status_code=422, detail="pick an opening time at least a minute from now")
+    if wait > max_days * 86400:
+        raise HTTPException(status_code=422, detail=f"a capsule can open at most {max_days} days from now")
+    if body.open_days not in CAPSULE_OPEN_DAYS:
+        raise HTTPException(status_code=422, detail="a capsule stays open for 1, 7 or 30 days")
     code = new_room_code()
-    return {"code": code, "host_key": host_key(code, secret)}
+    while store.capsule(code):          # capsules live long, so make sure the code is free
+        code = new_room_code()
+    capsule = Capsule(body.opens_at, body.open_days, clean_title(body.title))
+    store.create_capsule(code, capsule)
+    log.info("capsule room=%s opens_at=%d open_days=%d", code, capsule.opens_at, capsule.open_days)
+    return {"code": code, "host_key": host_key(code, secret), "capsule": capsule_info(capsule, store)}
+
+
+@app.get("/api/rooms/{code}")
+def room_info(code: str, store=Depends(get_store)):
+    room = checked_room(code)
+    capsule = store.capsule(room)
+    info = {"code": room, "now": now(store), "capsule": None}
+    if capsule:
+        info["capsule"] = capsule_info(capsule, store)
+        if info["capsule"]["sealed"]:
+            # How many things wait inside is the one thing a sealed capsule tells.
+            info["capsule"]["count"] = len(store.list(room, MAX_LISTED))
+    return info
+
+
+@app.get("/api/rooms/{code}/keepsake.zip")
+def download_keepsake(code: str, store=Depends(get_store)):
+    room = checked_room(code)
+    unsealed(room, store)
+    files = store.list(room, MAX_LISTED)
+    if not files:
+        raise HTTPException(status_code=404, detail="nothing in this room yet")
+    if sum(f.size for f in files) > KEEPSAKE_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="this room is too big for one download")
+    capsule = store.capsule(room)
+    path = keepsake.build(room, capsule.title if capsule else "", files, lambda fid: store.read(room, fid))
+    log.info("keepsake room=%s files=%d", room, len(files))
+    return FileResponse(
+        path,
+        media_type="application/zip",
+        filename=f"CloudDrop-{room}.zip",
+        background=BackgroundTask(os.unlink, path),
+    )
 
 
 @app.get("/api/rooms/{code}/files")
 def list_files(code: str, store=Depends(get_store)):
     room = checked_room(code)
+    unsealed(room, store)
     files = []
     for f in store.list(room):
         link = f"/api/rooms/{room}/files/{f.id}"
@@ -178,6 +280,7 @@ async def upload_file(
 @app.get("/api/rooms/{code}/files/{file_id:path}")
 def download_file(code: str, file_id: str, inline: bool = False, store=Depends(get_store)):
     room, file_id = checked_room(code), checked_file_id(file_id)
+    unsealed(room, store)
     if not store.exists(room, file_id):
         raise HTTPException(status_code=404, detail="not found")
     return RedirectResponse(store.download_url(room, file_id, attachment=not inline), status_code=302)
@@ -188,6 +291,7 @@ def raw_file(code: str, file_id: str, download: bool = False, store=Depends(get_
     room, file_id = checked_room(code), checked_file_id(file_id)
     if not getattr(store, "local", False) or not store.exists(room, file_id):
         raise HTTPException(status_code=404, detail="not found")
+    unsealed(room, store)
     name = file_id.split("/", 1)[-1]
     show = not download and extension(name) in INLINE_EXTENSIONS
     # The type comes from the file name, never from what the uploader claimed.
@@ -217,6 +321,7 @@ def delete_file(
     room, file_id = checked_room(code), checked_file_id(file_id)
     if not hmac.compare_digest(x_host_key, host_key(room, secret)):
         raise HTTPException(status_code=403, detail="only the host can delete files")
+    unsealed(room, store)
     if not store.exists(room, file_id):
         raise HTTPException(status_code=404, detail="not found")
     store.delete(room, file_id)
@@ -225,7 +330,8 @@ def delete_file(
 
 @app.get("/", response_class=HTMLResponse)
 def home():
-    return page(HOME)
+    notice = f'<p class="notice">{html.escape(NOTICE)}</p>' if NOTICE else ""
+    return page(HOME.replace("{{NOTICE}}", notice))
 
 
 @app.get("/r/{code}", response_class=HTMLResponse)

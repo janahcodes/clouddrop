@@ -18,3 +18,5 @@ services:
         value: "200000000"
       - key: CLOUDDROP_SECRET
         generateValue: true
+      - key: CLOUDDROP_NOTICE
+        value: "Free demo: everything here, time capsules included, is wiped whenever the server restarts. Try a capsule that opens within the hour."

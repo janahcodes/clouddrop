@@ -4,6 +4,12 @@ Every file belongs to a room and is stored under "rooms/<CODE>/<id>", where
 <id> is "<uuid>/<safe-filename>". Files are deleted one day after upload: in
 S3 by a lifecycle rule, on disk by a sweep, at most once a minute.
 
+A time capsule is a room that stays sealed until a chosen time: guests can add
+to it, but nobody can see what is inside until it opens. It then stays open for
+a chosen number of days, and everything in it is deleted when it closes. Its
+files live under "capsules/<CODE>/", next to "capsules/<CODE>/room.json" which
+holds the opening time.
+
 Both stores have the same methods, so the web service does not care which one
 it talks to. With S3 the service never handles AWS keys: boto3 picks up
 temporary credentials from the EC2 instance role (IMDSv2).
@@ -39,6 +45,33 @@ AUDIO_EXTENSIONS = {"webm", "ogg", "oga", "m4a", "mp3", "wav", "aac"}
 MAX_CAPTION = 140
 LIFETIME_SECONDS = 24 * 3600
 MAX_LISTED = 1000
+CAPSULE_OPEN_DAYS = (1, 7, 30)       # how long a capsule stays open once it opens
+CAPSULE_MAX_DAYS = 365               # the latest a capsule can open
+
+
+@dataclass
+class Capsule:
+    opens_at: float                  # unix time
+    open_days: int
+    title: str = ""
+
+    @property
+    def closes_at(self) -> float:
+        return self.opens_at + self.open_days * 86400
+
+    def sealed(self, now: float) -> bool:
+        return now < self.opens_at
+
+    def closed(self, now: float) -> bool:
+        return now >= self.closes_at
+
+    def to_json(self) -> str:
+        return json.dumps({"opens_at": self.opens_at, "open_days": self.open_days, "title": self.title})
+
+    @classmethod
+    def from_json(cls, text: str) -> "Capsule":
+        d = json.loads(text)
+        return cls(float(d["opens_at"]), int(d["open_days"]), str(d.get("title", "")))
 
 
 @dataclass
@@ -76,6 +109,10 @@ def safe_filename(name: str) -> str:
     if dot and len(ext) <= 10:
         return stem[: 127 - len(ext)] + dot + ext
     return cleaned[:128]
+
+
+def clean_title(text: str | None) -> str:
+    return clean_caption(text)[:60]
 
 
 def clean_caption(text: str | None) -> str:
@@ -120,8 +157,9 @@ class FileStore:
 
     local = False
 
-    def __init__(self, bucket: str, region: str, client=None):
+    def __init__(self, bucket: str, region: str, client=None, clock=time.time):
         self.bucket = bucket
+        self.clock = clock
         # Regional endpoint: presigned URLs built for the global endpoint get
         # redirected by S3 outside us-east-1, and the redirect breaks the signature.
         self.s3 = client or boto3.client(
@@ -129,10 +167,43 @@ class FileStore:
         )
         # Captions never change, so each one is read once (one HEAD request per file).
         self._captions: dict[str, str] = {}
+        self._capsules: dict[str, Capsule] = {}   # capsules never change either
 
-    @staticmethod
-    def _prefix(room: str) -> str:
-        return f"rooms/{room}/"
+    def capsule(self, room: str) -> Capsule | None:
+        """The room's capsule settings, or None for a plain room (or a capsule that has closed)."""
+        found = self._capsules.get(room)
+        if found is None:
+            try:
+                body = self.s3.get_object(Bucket=self.bucket, Key=f"capsules/{room}/room.json")["Body"]
+            except ClientError as err:
+                if err.response["Error"]["Code"] in ("404", "NoSuchKey", "NotFound"):
+                    return None
+                raise
+            found = self._capsules[room] = Capsule.from_json(body.read().decode())
+        if found.closed(self.clock()):
+            self._purge(room)
+            return None
+        return found
+
+    def _purge(self, room: str) -> None:
+        """Delete a closed capsule now rather than wait for the bucket's backstop rule."""
+        prefix = f"capsules/{room}/"
+        pages = self.s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=prefix)
+        for page in pages:
+            keys = [{"Key": obj["Key"]} for obj in page.get("Contents", [])]
+            if keys:
+                self.s3.delete_objects(Bucket=self.bucket, Delete={"Objects": keys, "Quiet": True})
+        self._capsules.pop(room, None)
+
+    def create_capsule(self, room: str, capsule: Capsule) -> None:
+        self.s3.put_object(
+            Bucket=self.bucket, Key=f"capsules/{room}/room.json",
+            Body=capsule.to_json().encode(), ContentType="application/json",
+        )
+        self._capsules[room] = capsule
+
+    def _prefix(self, room: str) -> str:
+        return f"capsules/{room}/" if self.capsule(room) else f"rooms/{room}/"
 
     def ping(self) -> bool:
         # A one-key listing rather than HeadBucket: the IAM role may only
@@ -177,9 +248,9 @@ class FileStore:
         )
         for page in pages:
             for obj in page.get("Contents", []):
-                files.append(
-                    describe(obj["Key"][len(prefix):], obj["Size"], obj["LastModified"], "")
-                )
+                file_id = obj["Key"][len(prefix):]
+                if is_valid_file_id(file_id):        # skips a capsule's room.json
+                    files.append(describe(file_id, obj["Size"], obj["LastModified"], ""))
         files = newest_first(files, limit)
         for f in files:
             f.caption = self._caption(prefix + f.id)
@@ -205,6 +276,9 @@ class FileStore:
             params["ResponseContentDisposition"] = f'attachment; filename="{name}"'
         return self.s3.generate_presigned_url("get_object", Params=params, ExpiresIn=expires)
 
+    def read(self, room: str, file_id: str) -> bytes:
+        return self.s3.get_object(Bucket=self.bucket, Key=self._prefix(room) + file_id)["Body"].read()
+
     def delete(self, room: str, file_id: str) -> None:
         key = self._prefix(room) + file_id
         self.s3.delete_object(Bucket=self.bucket, Key=key)
@@ -219,7 +293,8 @@ class LocalStore:
     """Files in a folder on this computer, for running CloudDrop with no cloud account.
 
     data/rooms/<CODE>/<uuid>/<name> holds the file and data/rooms/<CODE>/<uuid>.json
-    its caption. The web service streams files itself (see /api/rooms/.../raw/...).
+    its caption; a time capsule uses data/capsules/<CODE>/ the same way, plus
+    room.json. The web service streams files itself (see /api/rooms/.../raw/...).
 
     Many guests upload while a wall lists the room, so a file is written in
     data/incoming/ first and moved into the room when it is complete. A lock keeps
@@ -243,10 +318,26 @@ class LocalStore:
         self._lock = threading.Lock()
         self._swept = None
         (self.root / "rooms").mkdir(parents=True, exist_ok=True)
+        (self.root / "capsules").mkdir(exist_ok=True)
         shutil.rmtree(self.root / "incoming", ignore_errors=True)   # unfinished uploads from last time
         (self.root / "incoming").mkdir()
 
+    def capsule(self, room: str) -> Capsule | None:
+        """The room's capsule settings, or None for a plain room (or a capsule that has closed)."""
+        try:
+            found = Capsule.from_json((self.root / "capsules" / room / "room.json").read_text())
+        except (OSError, ValueError, KeyError):
+            return None
+        return None if found.closed(self.clock()) else found
+
+    def create_capsule(self, room: str, capsule: Capsule) -> None:
+        folder = self.root / "capsules" / room
+        folder.mkdir()
+        (folder / "room.json").write_text(capsule.to_json())
+
     def _room_dir(self, room: str) -> Path:
+        if self.capsule(room):
+            return self.root / "capsules" / room
         return self.root / "rooms" / room
 
     def path(self, room: str, file_id: str) -> Path:
@@ -273,9 +364,22 @@ class LocalStore:
                         item.with_suffix(".json").unlink(missing_ok=True)
                 if not any(room_dir.iterdir()):
                     room_dir.rmdir()
+            # A capsule goes all at once, when it closes.
+            for capsule_dir in (self.root / "capsules").iterdir():
+                try:
+                    capsule = Capsule.from_json((capsule_dir / "room.json").read_text())
+                except (OSError, ValueError, KeyError):
+                    capsule = None
+                if capsule is None or capsule.closed(now):
+                    shutil.rmtree(capsule_dir, ignore_errors=True)
 
     def used_bytes(self) -> int:
-        return sum(f.stat().st_size for f in (self.root / "rooms").rglob("*") if f.is_file())
+        return sum(
+            f.stat().st_size
+            for top in ("rooms", "capsules")
+            for f in (self.root / top).rglob("*")
+            if f.is_file()
+        )
 
     def put(
         self, room: str, filename: str, data: bytes, content_type: str, caption: str = ""
@@ -292,7 +396,7 @@ class LocalStore:
         now = self.clock()
         with self._lock:
             room_dir = self._room_dir(room)
-            room_dir.mkdir(exist_ok=True)
+            room_dir.mkdir(exist_ok=True)   # a capsule's folder already exists
             (room_dir / f"{uid}.json").write_text(
                 json.dumps({"caption": caption, "content_type": content_type or ""})
             )
@@ -308,7 +412,8 @@ class LocalStore:
 
     def list(self, room: str, limit: int = 100) -> list[StoredFile]:
         self.sweep()
-        cutoff = self.clock() - self.lifetime
+        # A capsule's files last until it closes (capsule() is None by then).
+        cutoff = 0 if self.capsule(room) else self.clock() - self.lifetime
         files = []
         try:
             folders = [f for f in self._room_dir(room).iterdir() if f.is_dir()]
@@ -332,6 +437,9 @@ class LocalStore:
 
     def exists(self, room: str, file_id: str) -> bool:
         return self.path(room, file_id).is_file()
+
+    def read(self, room: str, file_id: str) -> bytes:
+        return self.path(room, file_id).read_bytes()
 
     def content_type(self, room: str, file_id: str) -> str:
         return self._meta(room, file_id.split("/", 1)[0]).get("content_type", "")

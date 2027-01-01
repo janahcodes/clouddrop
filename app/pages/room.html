@@ -1,4 +1,13 @@
-  <p class="tagline">Anything added here shows up on every device in this room, and on its wall.</p>
+  <p class="tagline" id="tagline">Anything added here shows up on every device in this room, and on its wall.</p>
+  <section class="card sealed" id="sealed" hidden>
+    <div class="lock">&#128274;</div>
+    <h2 id="ctitle">Time capsule</h2>
+    <p>Sealed until <strong id="copens"></strong></p>
+    <div class="left" id="cleft"></div>
+    <p id="ccount"></p>
+    <p>Add photos and voice notes below. Nobody can see them until it opens, not even the person who made it.</p>
+  </section>
+  <p class="opened" id="opened" hidden></p>
   <section class="card room">
     <img src="/r/{{CODE}}/qr.svg" alt="QR code for this room">
     <div>
@@ -24,8 +33,10 @@
     <p id="status"></p>
   </section>
 
-  <section class="card">
-    <div class="head"><h2>In this room</h2><span class="muted" id="count"></span></div>
+  <section class="card" id="contents">
+    <div class="head"><h2>In this room</h2>
+      <a class="btn" id="keep" href="/api/rooms/{{CODE}}/keepsake.zip" hidden>Save everything (.zip)</a>
+      <span class="muted" id="count"></span></div>
     <ul id="list"><li class="empty">Loading&hellip;</li></ul>
   </section>
 <script>
@@ -35,6 +46,51 @@ const list = document.getElementById("list"), count = document.getElementById("c
       status = document.getElementById("status"), drop = document.getElementById("drop"),
       input = document.getElementById("file"), caption = document.getElementById("caption");
 let shown = null;
+let capsule = null, skew = 0;      // skew: server clock minus this device's clock
+const keep = document.getElementById("keep"), contents = document.getElementById("contents");
+
+const serverNow = () => Date.now() / 1000 + skew;
+const when = t => new Date(t * 1000).toLocaleString([], { dateStyle: "full", timeStyle: "short" });
+function left(s) {
+  s = Math.max(0, Math.floor(s));
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  if (d) return `${d} day${d === 1 ? "" : "s"} ${h} h ${m} min`;
+  if (h) return `${h} h ${m} min`;
+  return `${m} min ${String(s % 60).padStart(2, "0")} s`;
+}
+
+// What kind of room is this: a plain one, or a time capsule (sealed or open)?
+async function info() {
+  let r;
+  try { r = await (await fetch("/api/rooms/" + ROOM)).json(); } catch { return; }
+  skew = r.now - Date.now() / 1000;
+  capsule = r.capsule;
+  const sealed = !!(capsule && capsule.sealed);
+  document.getElementById("sealed").hidden = !sealed;
+  contents.hidden = sealed;
+  if (capsule) {
+    document.getElementById("tagline").textContent = "A time capsule: add to it now, open it together later.";
+    document.getElementById("ctitle").textContent = capsule.title || "Time capsule";
+    document.getElementById("copens").textContent = when(capsule.opens_at);
+    if (sealed) {
+      const n = capsule.count;
+      document.getElementById("ccount").textContent = n ? `${n} thing${n === 1 ? "" : "s"} sealed inside so far` : "Nothing inside yet";
+    }
+    const opened = document.getElementById("opened");
+    opened.hidden = sealed;
+    opened.textContent = `${capsule.title || "This time capsule"} opened on ${when(capsule.opens_at)}. ` +
+      `Everything in it is deleted on ${when(capsule.closes_at)}, so save what you want to keep.`;
+  }
+  if (!sealed) load();
+}
+
+function tick() {
+  if (!capsule || !capsule.sealed) return;
+  const s = capsule.opens_at - serverNow();
+  document.getElementById("cleft").textContent = s > 0 ? left(s) : "Opening…";
+  if (s <= 0) info();
+}
+setInterval(tick, 1000);
 
 function size(n) {
   return n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : (n / 1048576).toFixed(1) + " MB";
@@ -42,8 +98,14 @@ function size(n) {
 function say(msg, err) { status.textContent = msg; status.className = err ? "err" : ""; }
 
 async function load() {
+  if (capsule && capsule.sealed) return;
   let files;
-  try { files = await (await fetch(api)).json(); } catch { return; }   // offline for a moment: try again next time
+  try {
+    const res = await fetch(api);
+    if (res.status === 423) { info(); return; }        // became a sealed capsule view
+    files = await res.json();
+  } catch { return; }   // offline for a moment: try again next time
+  keep.hidden = !files.length;
   // Only redraw when the file list changed, so previews and players don't restart.
   const ids = files.map(f => f.id).join();
   if (ids === shown) return;
@@ -108,10 +170,11 @@ async function upload(files) {
     say("Uploading " + file.name + "…");
     if (!await send(file)) return;
   }
-  say(files.length === 1 ? "Uploaded " + files[0].name : "Uploaded " + files.length + " files");
+  const done = files.length === 1 ? "Uploaded " + files[0].name : "Uploaded " + files.length + " files";
+  say(capsule && capsule.sealed ? done + ". Sealed inside until " + when(capsule.opens_at) + "." : done);
   input.value = "";
   caption.value = "";
-  load();
+  capsule && capsule.sealed ? info() : load();
 }
 
 input.onchange = () => upload([...input.files]);
@@ -146,7 +209,11 @@ recbtn.onclick = async () => {
     recorder = null;
     say("Sending voice note…");
     const blob = new Blob(chunks, { type: mime.split(";")[0] || "audio/webm" });
-    if (await send(blob, "voice-note." + ext)) { say("Voice note sent"); caption.value = ""; load(); }
+    if (await send(blob, "voice-note." + ext)) {
+      say(capsule && capsule.sealed ? "Voice note sealed inside" : "Voice note sent");
+      caption.value = "";
+      capsule && capsule.sealed ? info() : load();
+    }
   };
   recorder.start();
   rec.classList.add("live");
@@ -158,7 +225,12 @@ recbtn.onclick = async () => {
   }, 250);
 };
 
-load();
-// Check for new things every 3 seconds while the tab is open.
-setInterval(() => { if (!document.hidden) load(); }, 3000);
+info().then(tick);
+// Check for new things every 3 seconds while the tab is open (a sealed capsule: its count, every 15).
+let beat = 0;
+setInterval(() => {
+  if (document.hidden) return;
+  beat++;
+  if (capsule && capsule.sealed) { if (beat % 5 === 0) info(); } else load();
+}, 3000);
 </script>

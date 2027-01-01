@@ -52,12 +52,24 @@
   body.is-host .tile:hover .hide { display:block; }
   .empty { margin:auto; text-align:center; color:var(--muted); font-size:22px; max-width:520px; }
   .empty b { color:var(--text); display:block; font-size:34px; margin-bottom:8px; }
+  [hidden] { display:none !important; }
+  #capsule { margin:auto; text-align:center; max-width:900px; }
+  #capsule .lock { font-size:64px; }
+  #capsule h2 { font-size:clamp(34px, 4.4vw, 72px); margin:.1em 0; letter-spacing:-.02em; }
+  #capsule .opens { color:var(--muted); font-size:clamp(18px, 1.6vw, 26px); }
+  #capsule .clock { display:flex; justify-content:center; gap:2vw; margin:5vh 0 4vh; }
+  #capsule .clock div { background:var(--panel); border:1px solid var(--line); border-radius:18px;
+                        padding:2vh 1.6vw; min-width:9vw; }
+  #capsule .clock b { display:block; font:700 clamp(44px, 6vw, 110px)/1 ui-monospace,monospace; }
+  #capsule .clock span { color:var(--muted); font-size:clamp(13px, 1vw, 18px); text-transform:uppercase; letter-spacing:.12em; }
+  #capsule .inside { font-size:clamp(18px, 1.6vw, 26px); }
+  body.reveal .tile { animation:pop .9s ease-out both; }
   @media (max-width:760px) { body { flex-direction:column; overflow:auto; } aside { width:auto; } #spot { flex-basis:30vh; } }
 </style></head>
 <body>
 <aside>
   <div class="brand"><div class="logo">&#9729;</div>CloudDrop</div>
-  <h1>Add your photos and voice notes</h1>
+  <h1 id="ask">Add your photos and voice notes</h1>
   <div class="qr"><img src="/r/{{CODE}}/qr.svg?dark=1" alt="QR code that opens this room"></div>
   <div>
     <div class="code">{{CODE}}</div>
@@ -66,10 +78,21 @@
   <div class="hostbar" id="hostbar">
     <button class="btn" id="full">Full screen (F)</button>
     <a class="btn" href="/r/{{CODE}}" style="text-decoration:none">Add from here</a>
+    <a class="btn" id="keep" href="/api/rooms/{{CODE}}/keepsake.zip" style="text-decoration:none" hidden>Save everything</a>
   </div>
-  <div class="stats"><span id="count">Waiting for the first photo</span><span>Everything disappears after 24 hours</span></div>
+  <div class="stats"><span id="count">Waiting for the first photo</span><span id="life">Everything disappears after 24 hours</span></div>
 </aside>
 <main>
+  <section id="capsule" hidden>
+    <div class="lock">&#128274;</div>
+    <h2 id="ctitle">Time capsule</h2>
+    <div class="opens" id="copens"></div>
+    <div class="clock">
+      <div><b id="cd">0</b><span>days</span></div><div><b id="ch">00</b><span>hours</span></div>
+      <div><b id="cm">00</b><span>minutes</span></div><div><b id="cs">00</b><span>seconds</span></div>
+    </div>
+    <div class="inside" id="cinside"></div>
+  </section>
   <section id="spot"></section>
   <section id="feed"></section>
   <div class="empty" id="empty"><b>The wall is ready.</b>Scan the code with a phone camera. Photos and voice notes show up here within a few seconds.</div>
@@ -148,9 +171,60 @@ function tile(f) {
   return el;
 }
 
+// A time capsule shows a countdown and how much waits inside, then everything at once.
+let capsule = null, skew = 0, checked = false;
+const keep = document.getElementById("keep");
+const when = t => new Date(t * 1000).toLocaleString([], { dateStyle: "long", timeStyle: "short" });
+
+async function info() {
+  let r;
+  try { r = await (await fetch("/api/rooms/" + ROOM)).json(); } catch { return; }
+  const wasSealed = capsule && capsule.sealed;
+  skew = r.now - Date.now() / 1000;
+  capsule = r.capsule;
+  checked = true;
+  const sealed = !!(capsule && capsule.sealed);
+  document.getElementById("capsule").hidden = !sealed;
+  if (capsule) {
+    document.getElementById("ask").textContent = sealed ? "Add to the time capsule" : "Add your photos and voice notes";
+    document.getElementById("ctitle").textContent = capsule.title || "Time capsule";
+    document.getElementById("copens").textContent = "Opens " + when(capsule.opens_at);
+    document.getElementById("life").textContent = "Deleted " + when(capsule.closes_at);
+  }
+  if (sealed) {
+    empty.style.display = "none";
+    const n = capsule.count;
+    document.getElementById("cinside").textContent = n
+      ? `${n} photo${n === 1 ? "" : "s"} and voice note${n === 1 ? "" : "s"} sealed inside. Nobody has seen ${n === 1 ? "it" : "them"} yet.`
+      : "Nothing inside yet. Scan the code to add the first one.";
+    count.textContent = n ? `${n} sealed inside` : "Waiting for the first one";
+  } else if (wasSealed) {
+    document.body.classList.add("reveal");          // it just opened: everything arrives together
+    setTimeout(() => document.body.classList.remove("reveal"), 4000);
+  }
+}
+
+function tick() {
+  if (!capsule || !capsule.sealed) return;
+  const s = Math.max(0, Math.floor(capsule.opens_at - (Date.now() / 1000 + skew)));
+  document.getElementById("cd").textContent = Math.floor(s / 86400);
+  document.getElementById("ch").textContent = String(Math.floor(s % 86400 / 3600)).padStart(2, "0");
+  document.getElementById("cm").textContent = String(Math.floor(s % 3600 / 60)).padStart(2, "0");
+  document.getElementById("cs").textContent = String(s % 60).padStart(2, "0");
+  if (s === 0) info().then(load);
+}
+setInterval(tick, 1000);
+
 async function load() {
+  if (!checked) await info();
+  if (capsule && capsule.sealed) return;
   let files;
-  try { files = await (await fetch(api)).json(); } catch { return; }   // keep showing what we have
+  try {
+    const res = await fetch(api);
+    if (res.status === 423) { await info(); return; }
+    files = await res.json();
+  } catch { return; }   // keep showing what we have
+  keep.hidden = !files.length;
   files = files.filter(f => f.is_image || f.is_audio);
   const ids = new Set(files.map(f => f.id));
   for (const [id, el] of tiles) if (!ids.has(id)) { el.remove(); tiles.delete(id); }
@@ -177,7 +251,12 @@ async function load() {
   document.querySelectorAll(".when").forEach(w => w.textContent = ago(w.dataset.time));
 }
 
-load();
-setInterval(load, 2000);
+load().then(tick);
+// Every 2 seconds; a sealed capsule only needs its count now and then.
+let beat = 0;
+setInterval(() => {
+  beat++;
+  if (capsule && capsule.sealed) { if (beat % 5 === 0) info(); } else load();
+}, 2000);
 </script>
 </body></html>

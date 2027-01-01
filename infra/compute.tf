@@ -36,7 +36,7 @@ resource "aws_instance" "app" {
 }
 
 # The service's code, uploaded under "deploy/" in the same bucket. The lifecycle
-# rule only expires "rooms/", so these stay until the next apply or destroy.
+# rules only expire "rooms/" and "capsules/", so these stay until the next apply or destroy.
 locals {
   app_files = toset(concat(
     ["requirements.txt"],

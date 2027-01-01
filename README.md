@@ -5,6 +5,10 @@ or projector, guests scan one QR code with their phone camera, and what they
 send appears on the screen within a couple of seconds. No accounts, no app to
 install, and everything disappears after 24 hours.
 
+Or make it a **time capsule**: everyone adds to it now, nobody sees anything until the day it
+opens, and then it's revealed all at once. Before anything disappears, one button saves the whole
+room as a **keepsake**, an album you can keep forever.
+
 The same rooms also move files between your own phone and laptop.
 
 **Try it live: https://clouddrop-y45b.onrender.com** (free hosting: if nobody has used it for 15
@@ -13,6 +17,8 @@ minutes, the first visit takes about a minute to wake it up.)
 | The wall, on a big screen | A guest's phone |
 |---|---|
 | ![Live wall with a QR code, the newest photo large, a voice note and an older photo](docs/images/wall.jpg) | ![Phone page with a caption box, a voice-note button and the room's items](docs/images/phone.jpg) |
+| **A sealed time capsule counting down** | **The keepsake album, opened from the zip** |
+| ![Wall showing "New Year 2027" with a countdown and "3 photos and voice notes sealed inside"](docs/images/capsule.jpg) | ![Album page with three photos, a voice note, captions and times](docs/images/keepsake.jpg) |
 
 *Screenshots from a local test run with made-up pictures, captions and a voice note.*
 
@@ -29,6 +35,14 @@ minutes, the first visit takes about a minute to wake it up.)
 - **Photos leave their secrets behind.** A phone can write the exact place, time and camera inside a
   photo. CloudDrop removes them on arrival, so a guest who downloads your photo cannot see where it
   was taken. The picture itself is not compressed again.
+- **Time capsules.** Pick a name, the day it opens, and how long it then stays open (1, 7 or 30
+  days). Until then guests can add photos and voice notes, but nobody can see or download anything,
+  not even the person who made it: the server refuses every look inside, and the only thing it
+  tells is how many things are waiting. The wall shows a countdown and reveals everything together
+  the moment it opens. When it closes, all of it is deleted.
+- **Keepsake.** *Save everything* downloads the room as one zip: every file, numbered oldest first,
+  and `album.html`, a page that shows the photos with their captions and plays the voice notes. It
+  needs no internet and keeps working after the room is gone.
 - **Runs on a laptop for free, or on AWS.** With no cloud settings, files go in a `data/` folder and
   are swept after 24 hours. With `BUCKET_NAME` set they go to a private S3 bucket, where a lifecycle
   rule deletes them after a day.
@@ -55,7 +69,8 @@ below serves https, where both work.
 choose **New → Blueprint**, pick the repo, and apply. It serves https, so voice notes work, and it
 keeps files on the service's own disk (200 MB at most, deleted after 24 hours). On the free plan the
 service sleeps after 15 minutes without visitors and takes about a minute to wake, and a restart
-empties every room. A [Dockerfile](Dockerfile) does the same for hosts that run containers.
+empties every room, time capsules included: there a capsule is a demo, best set to open within the
+hour (an open wall keeps the service awake). On AWS, capsules live in S3 and wait as long as asked. A [Dockerfile](Dockerfile) does the same for hosts that run containers.
 
 ## How it works
 
@@ -72,6 +87,12 @@ wall  ──every 2 s: "what's in room ABC234?"──▶ FastAPI ──▶ newes
 - **Pictures and voice notes** are shown through a stable link (`…/files/<id>?inline=1`) that is
   turned into a fresh short-lived signed S3 link on every request. A wall left open for hours can
   still play an old voice note, and the bucket itself stays private.
+- **Time capsules** keep `capsules/<CODE>/room.json` (when it opens, how long it stays open, its
+  name) next to their files. Every route that could reveal a file (the list, a download, the raw
+  file, a delete, the keepsake) checks it first and answers `423 Locked` while it is sealed. The
+  store deletes a capsule the moment it closes; in S3 a 400-day lifecycle rule is only a backstop.
+- **The keepsake** is written into a temporary file one room file at a time, so a big room does not
+  have to fit in memory, and the temporary file is removed as soon as it has been sent.
 - **Host keys** are an HMAC of the room code with a server secret: nothing is stored per room, and
   the key for one room is useless in another.
 - **Captions** are cleaned to one line of at most 140 characters. In S3 they travel as object
@@ -90,7 +111,7 @@ wall  ──every 2 s: "what's in room ABC234?"──▶ FastAPI ──▶ newes
 
 One EC2 instance (FastAPI behind Caddy, which gets a Let's Encrypt certificate), a private S3
 bucket with a one-day lifecycle rule, a Route 53 record, and an IAM role that can only use
-`rooms/` (and read the app's own code under `deploy/`) in that one bucket. All of it is Terraform.
+`rooms/` and `capsules/` (and read the app's own code under `deploy/`) in that one bucket. All of it is Terraform.
 [docs/cost-estimate.md](docs/cost-estimate.md) prices it at three traffic levels.
 
 Prerequisites: an AWS account, the AWS CLI signed in, Terraform, and a domain whose nameservers
@@ -120,8 +141,10 @@ The Route 53 hosted zone is made by hand; delete it in the console if you no lon
 ```
 
 Every API test runs twice, against S3 (faked in memory with moto, so no AWS account is touched) and
-against a folder on disk: 77 tests, covering host keys, hidden photo details, captions, voice notes, the 24-hour sweep,
-newest-first listing, guests uploading while walls are open, and that uploaded web pages are never opened on the site.
+against a folder on disk: 115 tests, covering host keys, hidden photo details, captions, voice notes, the 24-hour sweep,
+newest-first listing, guests uploading while walls are open, that uploaded web pages are never opened on the site,
+and time capsules and keepsakes. A clock the tests move forward stands in for waiting days: nothing inside a sealed
+capsule can be reached by any route, it opens on time, outlives a normal room, and leaves nothing behind when it closes.
 
 ## Limits
 
@@ -132,14 +155,18 @@ newest-first listing, guests uploading while walls are open, and that uploaded w
   parts, such as a live clip or HDR layer stored behind the picture, are dropped too.
 - Rooms have no password: anyone with the code can add to it (only the host can remove).
 - If the server's secret changes (on AWS, when the instance is replaced), old host keys stop
-  working. Rooms only live a day, so this is rarely noticed.
+  working. Rooms only live a day, so this is rarely noticed; a long capsule can outlive its host key,
+  and then nobody can take things down from it (it still opens and closes on time).
+- A capsule opens for everyone at once, including anyone who only has the code: it is a shared
+  surprise, not a private vault.
 - The updated AWS setup passes `terraform fmt`, but it has not been applied to a live account since
   the course ended; the original version ran on AWS during the course.
 
 ## Layout
 
 ```
-app/main.py       web service: rooms, uploads, host keys, the wall
+app/main.py       web service: rooms, capsules, uploads, host keys, the wall
+app/keepsake.py   the keepsake zip and its offline album page
 app/photos.py     removes place, time and camera details from photos
 app/storage.py    S3 store and on-disk store with the same methods
 app/pages/        the home, room and wall pages (HTML, CSS, a little JavaScript)
@@ -151,4 +178,4 @@ docs/             architecture diagram, cost estimate, screenshots
 ```
 
 First built as project 1 of a cloud computing course (the first commit is that version);
-the live wall, voice notes, captions, host keys and laptop mode came after.
+the live wall, voice notes, captions, host keys, laptop mode, time capsules and keepsakes came after.

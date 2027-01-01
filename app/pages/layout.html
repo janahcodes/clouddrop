@@ -10,6 +10,7 @@
             --accent:#8b85ff; --accent-soft:#23264a; --danger:#ff6b6b; }
   }
   * { box-sizing: border-box; }
+  [hidden] { display:none !important; }
   body { margin:0; background:var(--bg); color:var(--text);
          font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; }
   main { max-width:760px; margin:0 auto; padding:40px 16px; }
@@ -76,9 +77,27 @@
     .meta audio { max-width:none; }
   }
   footer { color:var(--muted); font-size:12px; text-align:center; }
+  .notice { background:var(--accent-soft); border-radius:10px; padding:10px 14px; margin:-14px 0 24px; font-size:14px; }
+  .err { color:var(--danger); font-size:14px; margin:10px 0 0; }
+  .err:empty { display:none; }
+  .capsule { display:grid; grid-template-columns:1.2fr 1.3fr 1fr auto; gap:10px; align-items:end; }
+  .capsule label { display:flex; flex-direction:column; gap:4px; font-size:13px; color:var(--muted); }
+  .capsule input, .capsule select { padding:9px 10px; border:1px solid var(--line); border-radius:8px;
+                                    background:var(--bg); color:var(--text); font:inherit; min-width:0; }
+  @media (max-width:620px) { .capsule { grid-template-columns:1fr; } }
+  .sealed { text-align:center; background:linear-gradient(135deg,#2a2560,#15203f); color:#f2f3f8; border:0; }
+  .sealed h2 { font-size:22px; margin-bottom:2px; }
+  .sealed .lock { font-size:34px; }
+  .sealed .left { font:700 30px/1.2 ui-monospace,monospace; margin:10px 0 4px; }
+  .sealed p { margin:4px 0; color:#c9cce0; }
+  .opened { background:var(--accent-soft); border-radius:10px; padding:10px 14px; margin:0 0 20px; font-size:14px; }
+  .head { gap:10px; flex-wrap:wrap; align-items:center; }
+  .head h2 { white-space:nowrap; margin:0; }
+  .head .btn { margin-left:auto; }
+  @media (max-width:520px) { .head .btn { order:3; margin-left:0; } }
 </style></head>
 <body><main>
   <header><a href="/"><div class="logo">&#9729;</div><h1>CloudDrop</h1></a></header>
   {{BODY}}
-  <footer>Served by {{HOST}} &middot; files are deleted automatically after 24 hours</footer>
+  <footer>Served by {{HOST}} &middot; rooms are deleted after 24 hours, time capsules when they close</footer>
 </main></body></html>

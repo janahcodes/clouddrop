@@ -1,6 +1,8 @@
 # The instance role is the only identity the running service has. It can
-# list, read, write and delete objects under "rooms/" in exactly one bucket,
-# read its own code under "deploy/", and nothing else.
+# list, read, write and delete objects under "rooms/" and "capsules/" in
+# exactly one bucket, read its own code under "deploy/", and nothing else.
+# Listing "capsules/" also matters for a plain room: without it, S3 answers
+# "access denied" instead of "not found" when the service checks for room.json.
 
 data "aws_iam_policy_document" "ec2_assume" {
   statement {
@@ -25,14 +27,17 @@ data "aws_iam_policy_document" "app" {
     condition {
       test     = "StringLike"
       variable = "s3:prefix"
-      values   = ["rooms/*", "deploy/*"]
+      values   = ["rooms/*", "capsules/*", "deploy/*"]
     }
   }
 
   statement {
-    sid       = "ReadWriteRoomFiles"
-    actions   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
-    resources = ["${aws_s3_bucket.files.arn}/rooms/*"]
+    sid     = "ReadWriteRoomFiles"
+    actions = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+    resources = [
+      "${aws_s3_bucket.files.arn}/rooms/*",
+      "${aws_s3_bucket.files.arn}/capsules/*",
+    ]
   }
 
   statement {

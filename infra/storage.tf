@@ -11,7 +11,9 @@ resource "aws_s3_bucket" "files" {
 }
 
 # Room files are temporary: S3 deletes them one day after upload, so the
-# bucket never grows and nothing has to run a cleanup job.
+# bucket never grows and nothing has to run a cleanup job. A time capsule is
+# deleted by the service as soon as it closes (at most 365 days sealed plus 30
+# open); the second rule is only a backstop in case that never happens.
 resource "aws_s3_bucket_lifecycle_configuration" "files" {
   bucket = aws_s3_bucket.files.id
 
@@ -23,6 +25,17 @@ resource "aws_s3_bucket_lifecycle_configuration" "files" {
     }
     expiration {
       days = 1
+    }
+  }
+
+  rule {
+    id     = "backstop-capsules"
+    status = "Enabled"
+    filter {
+      prefix = "capsules/"
+    }
+    expiration {
+      days = 400
     }
   }
 }
